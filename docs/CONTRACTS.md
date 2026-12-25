@@ -74,8 +74,10 @@ cache.lookup(question) // -> { matched, match_type: 'exact'|'fuzzy'|'none', ques
 ## src/queue/time_window_scheduler.js (agent_2)
 ```js
 const { createScheduler, loadWindows } = require('./src/queue/time_window_scheduler');
-const s = createScheduler({ windows, intervalMs = 30000, upcomingMs = 15*60*1000, now = Date.now, onAlert = () => {} });
-s.check()      // -> alerts [{id,title,type,window_status:'active'|'upcoming',expires_at ISO}]; onAlert(alert) only on status transitions
+const s = createScheduler({ windows, intervalMs = 30000, upcomingMs = 15*60*1000, now = Date.now, onAlert = () => {}, claim });
+s.check()      // -> alerts [{id,title,type,window_status:'active'|'upcoming',expires_at ISO}]; onAlert(alert, {dedupeKey}) only on status transitions
+               //    with claim(key,{expiresAtMs,nowMs}) -> bool: fires only if claim returns true (restart/replica-safe); claim throw -> no fire, retry next tick
+// src/queue/fired_ledger.js: createFiredLedger({dbPath}) -> {claim, release, prune, close}; table scheduler_fired, own connection (no user_version change)
 s.getAlerts()  // last computed
 s.start()      // setInterval(...).unref(); idempotent; runs one check immediately
 s.stop()       // clearInterval; idempotent

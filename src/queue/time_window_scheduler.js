@@ -5,7 +5,7 @@
  *
  * Contract (docs/CONTRACTS.md):
  *   const { createScheduler, loadWindows } = require('./src/queue/time_window_scheduler');
- *   const s = createScheduler({ windows, intervalMs = 30000, upcomingMs = 15*60*1000, now = Date.now, onAlert = () => {} });
+ *   const s = createScheduler({ windows, intervalMs = 30000, upcomingMs = 15*60*1000, now = Date.now, onAlert = () => {}, claim });
  *   s.check()     -> [{ id, title, type, window_status: 'active'|'upcoming', expires_at ISO }]
  *   s.getAlerts() -> last computed alerts
  *   s.start() / s.stop() / s.isRunning()
@@ -19,6 +19,13 @@
  *   upcoming : now < start <= now + upcomingMs
  *   past windows and windows further away than upcomingMs produce no alert.
  *
+ * Restart-safe dedupe (optional `claim`):
+ *   claim(dedupeKey, { expiresAtMs, nowMs }) -> boolean, called synchronously before onAlert.
+ *   onAlert fires only when claim returns true. If claim throws, nothing fires and the
+ *   transition is retried on the next check(). onAlert receives (alert, { dedupeKey }).
+ *   Without `claim`, dedupe is in-memory only (fires again after a restart).
+ *   See src/queue/fired_ledger.js for the SQLite-backed claim.
+ *
  * expires_at choice: for BOTH statuses expires_at is the window's END time. An alert
  * stays relevant to the player until the window closes (an upcoming quiz is still
  * worth showing right up until it is over; it simply flips to 'active' at start),
@@ -27,6 +34,7 @@
  */
 
 const fs = require('node:fs');
+const { dedupeKey } = require('./fired_ledger');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MINUTE_MS = 60 * 1000;
@@ -115,6 +123,7 @@ function createScheduler({
   upcomingMs = 15 * 60 * 1000,
   now = Date.now,
   onAlert = () => {},
+  claim = null,
 } = {}) {
   const defs = [];
   const seenIds = new Set();
@@ -134,9 +143,9 @@ function createScheduler({
     return v instanceof Date ? v.getTime() : Number(v);
   }
 
-  function emit(alert) {
+  function emit(alert, meta) {
     try {
-      const r = onAlert({ ...alert });
+      const r = onAlert({ ...alert }, { ...meta });
       if (r && typeof r.catch === 'function') r.catch(() => {});
     } catch {
       // onAlert errors must never break the scheduler.
@@ -178,10 +187,21 @@ function createScheduler({
     found.forEach(({ win, status, occ }, i) => {
       present.add(win.id);
       const key = `${status}@${occ.startMs}`;
-      if (lastState.get(win.id) !== key) {
+      if (lastState.get(win.id) === key) return;
+      const dk = dedupeKey(win.id, status, occ.startMs);
+      if (typeof claim === 'function') {
+        let won;
+        try {
+          won = claim(dk, { expiresAtMs: occ.endMs, nowMs }) === true;
+        } catch {
+          return; // could not record the claim: do not fire, retry next tick
+        }
         lastState.set(win.id, key);
-        emit(next[i]);
+        if (!won) return; // already sent by an earlier process / another instance
+      } else {
+        lastState.set(win.id, key);
       }
+      emit(next[i], { dedupeKey: dk });
     });
     for (const id of lastState.keys()) if (!present.has(id)) lastState.delete(id);
 

@@ -11,6 +11,7 @@ const crypto = require('node:crypto');
 const { createStore } = require('./src/storage/sqlite_store');
 const { createQuizCache } = require('./src/workers/quiz_answer_cache');
 const { createScheduler, loadWindows } = require('./src/queue/time_window_scheduler');
+const { createFiredLedger } = require('./src/queue/fired_ledger');
 const { createWebhookNotifier } = require('./src/workers/webhook_notifier');
 const { createRateLimiter, clientIp, createSemaphore } = require('./src/security/rate_limiter');
 
@@ -151,15 +152,34 @@ function createServer(opts = {}) {
     logger: log,
     ...(fetchImpl ? { fetchImpl } : {}),
   });
+  // Durable "already sent" ledger in the same SQLite file: a restart or a second
+  // replica must not re-send webhooks for windows that already fired.
+  const firedLedger = createFiredLedger({ dbPath });
+  const pendingAlerts = new Set();
   const scheduler = createScheduler({
     windows: Array.isArray(windows) ? windows : loadWindows(windowsPath),
     intervalMs: schedulerIntervalMs,
     ...(now ? { now } : {}),
-    onAlert: (alert) => {
+    claim: (key, info) => firedLedger.claim(key, info),
+    onAlert: (alert, { dedupeKey } = {}) => {
       // Fire-and-forget; notifier never throws and redacts its payload/logs.
-      notifier.notify({ event: 'window_alert', data: alert }).catch(() => {});
+      // Claimed before send (at-most-once). A definite delivery failure releases the
+      // claim so the next restart can retry it; this process will not re-send it.
+      const p = notifier
+        .notify({ event: 'window_alert', data: alert })
+        .then((r) => {
+          if (r && !r.delivered && !r.skipped && dedupeKey) firedLedger.release(dedupeKey);
+        })
+        .catch(() => {})
+        .finally(() => pendingAlerts.delete(p));
+      pendingAlerts.add(p);
     },
   });
+
+  /** Resolves when every in-flight webhook from the scheduler has settled. */
+  async function flushAlerts() {
+    while (pendingAlerts.size) await Promise.allSettled([...pendingAlerts]);
+  }
 
   const indexHtmlPath = path.join(ROOT, 'public', 'index.html');
   const loginIpLimiter = createRateLimiter({ windowMs: lim.windowMs, max: lim.loginPerIp });
@@ -414,6 +434,11 @@ function createServer(opts = {}) {
           } catch (e) {
             log.warn(`[purge] failed ${e && e.code ? e.code : ''}`);
           }
+          try {
+            firedLedger.prune(now ? Number(now()) : Date.now());
+          } catch (e) {
+            log.warn(`[purge] fired ledger prune failed ${e && e.code ? e.code : ''}`);
+          }
         }, PURGE_INTERVAL_MS);
         purgeTimer.unref();
         resolve({ port: server.address().port });
@@ -436,10 +461,13 @@ function createServer(opts = {}) {
         t.unref();
       });
     }
+    // Give in-flight webhooks a short chance to settle so failures can release their claim.
+    await Promise.race([flushAlerts(), new Promise((r) => setTimeout(r, 2000).unref())]);
+    firedLedger.close();
     store.close();
   }
 
-  return { server, listen, close, store, quizCache, scheduler, notifier };
+  return { server, listen, close, store, quizCache, scheduler, notifier, flushAlerts };
 }
 
 module.exports = { createServer };
