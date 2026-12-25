@@ -1,0 +1,20 @@
+[
+  {
+    "id": "quiz-midday",
+    "title": "Midday Trivia Quiz • ควิซรอบเที่ยง",
+    "type": "quiz",
+    "daily": { "start": "12:00", "durationMinutes": 30, "utcOffsetMinutes": 420 }
+  },
+  {
+    "id": "quiz-evening",
+    "title": "Evening Trivia Quiz • ควิซรอบค่ำ",
+    "type": "quiz",
+    "daily": { "start": "20:00", "durationMinutes": 30, "utcOffsetMinutes": 420 }
+  },
+  {
+    "id": "reward-claim-daily",
+    "title": "Daily Reward Claim Window • ช่วงเวลารับรางวัลประจำวัน",
+    "type": "reward",
+    "daily": { "start": "18:00", "durationMinutes": 359, "utcOffsetMinutes": 420 }
+  }
+]

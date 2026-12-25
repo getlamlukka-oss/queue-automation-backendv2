@@ -1,0 +1,936 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<title>Game Companion HUD</title>
+<style>
+  :root {
+    --bg: #0B0D14;
+    --card: #141722;
+    --border: #262B3D;
+    --input: #0F111A;
+    --red: #DC2626;
+    --yellow: #FACC15;
+    --violet: #8B5CF6;
+    --green: #22C55E;
+    --text: #E6E8F0;
+    --muted: #9AA1B9;
+    --radius: 12px;
+    --focus: 0 0 0 3px rgba(139, 92, 246, .65);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans Thai", "Leelawadee UI", Tahoma, sans-serif;
+    font-size: 15px;
+    line-height: 1.5;
+    min-height: 100vh;
+  }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
+  a { color: var(--violet); }
+  button, input { font: inherit; color: inherit; }
+  :focus-visible { outline: none; box-shadow: var(--focus); }
+
+  /* Header */
+  .hud-header {
+    position: sticky; top: 0; z-index: 10;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 10px 14px;
+    background: rgba(11, 13, 20, .92);
+    border-bottom: 1px solid var(--border);
+    backdrop-filter: blur(6px);
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; letter-spacing: .3px; }
+  .brand svg { flex: none; }
+  .brand span { font-size: 16px; }
+  .header-actions { display: flex; align-items: center; gap: 8px; }
+  .player-chip {
+    display: none; align-items: center; gap: 6px;
+    padding: 4px 10px; border: 1px solid var(--border); border-radius: 999px;
+    background: var(--card); color: var(--muted); font-size: 13px; max-width: 40vw;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .player-chip.on { display: inline-flex; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); flex: none; }
+
+  /* Layout */
+  main {
+    display: grid; gap: 14px;
+    grid-template-columns: 1fr;
+    padding: 14px;
+    max-width: 1200px; margin: 0 auto;
+  }
+  @media (min-width: 860px) {
+    main {
+      grid-template-columns: 360px 1fr;
+      grid-template-areas:
+        "alerts alerts"
+        "auth trivia"
+        "checklist trivia";
+      align-items: start;
+    }
+    [data-component="alerts"] { grid-area: alerts; }
+    [data-component="auth"] { grid-area: auth; }
+    [data-component="trivia"] { grid-area: trivia; }
+    [data-component="checklist"] { grid-area: checklist; }
+  }
+  @media (min-width: 1100px) {
+    main {
+      grid-template-columns: 340px 1fr 320px;
+      grid-template-areas:
+        "alerts alerts alerts"
+        "auth trivia checklist";
+    }
+  }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+    min-width: 0;
+  }
+  .card h2 {
+    margin: 0 0 12px; font-size: 16px; display: flex; align-items: center; gap: 8px;
+  }
+  .card h2 .tag {
+    font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+    background: rgba(139, 92, 246, .15); color: var(--violet); border: 1px solid rgba(139,92,246,.35);
+  }
+  .muted { color: var(--muted); }
+  .small { font-size: 13px; }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    min-height: 42px; padding: 0 16px;
+    border-radius: 10px; border: 1px solid transparent;
+    font-weight: 700; cursor: pointer;
+    transition: transform .08s ease, filter .15s ease;
+  }
+  .btn:active { transform: translateY(1px); }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  .btn-red { background: var(--red); color: #fff; }
+  .btn-red:hover:not(:disabled) { filter: brightness(1.1); }
+  .btn-yellow { background: var(--yellow); color: #111318; }
+  .btn-yellow:hover:not(:disabled) { filter: brightness(1.05); }
+  .btn-ghost { background: transparent; color: var(--text); border-color: var(--border); }
+  .btn-ghost:hover:not(:disabled) { border-color: var(--violet); }
+  .btn-sm { min-height: 34px; padding: 0 12px; font-size: 13px; }
+  .btn-icon { min-height: 36px; width: 36px; padding: 0; }
+
+  /* Inputs */
+  label.field { display: block; margin-bottom: 12px; }
+  label.field > span { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+  .input {
+    width: 100%; min-height: 44px; padding: 0 12px;
+    background: var(--input); border: 1px solid var(--border); border-radius: 10px;
+    color: var(--text);
+  }
+  .input:focus { border-color: var(--violet); outline: none; box-shadow: var(--focus); }
+  .pw-wrap { position: relative; }
+  .pw-wrap .input { padding-right: 48px; }
+  .eye-toggle {
+    position: absolute; right: 4px; top: 4px;
+    width: 36px; height: 36px; border-radius: 8px;
+    background: transparent; border: 0; color: var(--muted); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .eye-toggle:hover { color: var(--text); }
+  .eye-toggle[aria-pressed="true"] { color: var(--violet); }
+  .eye-toggle .eye-closed { display: none; }
+  .eye-toggle[aria-pressed="true"] .eye-open { display: none; }
+  .eye-toggle[aria-pressed="true"] .eye-closed { display: inline; }
+
+  /* Tabs */
+  .tabs { display: flex; gap: 6px; padding: 4px; background: var(--input); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 14px; }
+  .tab {
+    flex: 1; min-height: 38px; border: 0; border-radius: 8px; background: transparent;
+    color: var(--muted); font-weight: 700; cursor: pointer;
+  }
+  .tab[aria-selected="true"] { background: var(--card); color: var(--text); box-shadow: inset 0 -2px 0 var(--violet); }
+
+  .msg { min-height: 20px; font-size: 13px; margin: 8px 0 0; }
+  .msg.err { color: #F87171; }
+  .msg.ok { color: var(--green); }
+
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .row.end { justify-content: flex-end; }
+  .grow { flex: 1 1 auto; min-width: 0; }
+
+  /* Trivia */
+  .search-row { display: flex; gap: 8px; }
+  .search-row .input { flex: 1; min-width: 0; }
+  .answer {
+    margin-top: 14px; padding: 14px; border-radius: 10px;
+    background: var(--input); border: 1px solid var(--border);
+    min-height: 96px;
+  }
+  .answer .q { color: var(--muted); font-size: 13px; margin: 0 0 6px; word-break: break-word; }
+  .answer .a { font-size: 18px; font-weight: 700; margin: 0 0 10px; word-break: break-word; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    border: 1px solid transparent; white-space: nowrap;
+  }
+  .badge-high { background: rgba(34, 197, 94, .15); color: #4ADE80; border-color: rgba(34,197,94,.4); }
+  .badge-mid { background: rgba(250, 204, 21, .15); color: var(--yellow); border-color: rgba(250,204,21,.45); }
+  .badge-low { background: rgba(220, 38, 38, .15); color: #F87171; border-color: rgba(220,38,38,.45); }
+  .badge-status { background: rgba(139, 92, 246, .15); color: #C4B5FD; border-color: rgba(139,92,246,.4); }
+  .spinner {
+    width: 16px; height: 16px; border-radius: 50%;
+    border: 2px solid var(--border); border-top-color: var(--violet);
+    animation: spin .8s linear infinite; display: none;
+  }
+  .spinner.on { display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Alerts */
+  [data-component="alerts"] { border-left: 4px solid var(--violet); }
+  .alert-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  @media (min-width: 640px) { .alert-list { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); } }
+  .alert-item {
+    display: flex; align-items: center; gap: 10px; justify-content: space-between;
+    padding: 10px 12px; border-radius: 10px; background: var(--input); border: 1px solid var(--border);
+  }
+  .alert-item .title { font-weight: 700; word-break: break-word; }
+  .alert-item .countdown { font-variant-numeric: tabular-nums; font-size: 13px; color: var(--muted); }
+  .st-active { background: var(--red); color: #fff; animation: pulse 1.4s ease-in-out infinite; }
+  .st-upcoming { background: var(--yellow); color: #111318; }
+  .st-other { background: var(--border); color: var(--text); }
+  @keyframes pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, .7); }
+    50% { box-shadow: 0 0 0 6px rgba(220, 38, 38, 0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .st-active, .spinner { animation: none; }
+    .btn { transition: none; }
+  }
+
+  /* Progress */
+  .progress { height: 8px; background: var(--input); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
+  .progress > div { height: 100%; width: 0; background: var(--violet); transition: width .25s ease; }
+
+  /* Checklist */
+  .check-list { list-style: none; margin: 12px 0; padding: 0; display: grid; gap: 6px; }
+  .check-list label {
+    display: flex; align-items: center; gap: 10px; cursor: pointer;
+    padding: 10px 12px; border-radius: 10px; background: var(--input); border: 1px solid var(--border);
+  }
+  .check-list input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--violet); flex: none; }
+  .check-list input:checked + span { color: var(--muted); text-decoration: line-through; }
+  .check-list label:focus-within { border-color: var(--violet); }
+
+  /* Onboarding modal */
+  .ob-backdrop {
+    position: fixed; inset: 0; z-index: 50;
+    background: rgba(5, 6, 10, .72);
+    display: flex; align-items: center; justify-content: center; padding: 14px;
+  }
+  .ob-backdrop[hidden] { display: none; }
+  .ob-dialog {
+    width: 100%; max-width: 520px; max-height: calc(100vh - 28px); overflow: auto;
+    background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 18px;
+    box-shadow: 0 20px 60px rgba(0,0,0,.5);
+  }
+  .ob-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+  .ob-head h2 { margin: 0; font-size: 17px; }
+  .ob-steps { list-style: none; padding: 0; margin: 14px 0; display: grid; gap: 8px; counter-reset: s; }
+  .ob-steps li {
+    display: flex; gap: 12px; align-items: flex-start;
+    padding: 10px 12px; border-radius: 10px; background: var(--input); border: 1px solid var(--border);
+  }
+  .ob-steps li.current { border-color: var(--violet); }
+  .ob-num {
+    flex: none; width: 28px; height: 28px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: rgba(139,92,246,.18); color: #C4B5FD; font-weight: 800; font-size: 13px;
+  }
+  .ob-steps li.done .ob-num { background: var(--violet); color: #fff; }
+  .ob-steps strong { display: block; }
+  .ob-body[hidden] { display: none; }
+  .chev { transition: transform .2s ease; }
+  [aria-expanded="false"] .chev { transform: rotate(-90deg); }
+</style>
+</head>
+<body>
+
+<header class="hud-header">
+  <div class="brand">
+    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+      <rect x="2" y="6" width="20" height="12" rx="6" stroke="#8B5CF6" stroke-width="2"/>
+      <path d="M7 10v4M5 12h4" stroke="#FACC15" stroke-width="2" stroke-linecap="round"/>
+      <circle cx="16" cy="11" r="1.3" fill="#DC2626"/>
+      <circle cx="18" cy="13.5" r="1.3" fill="#DC2626"/>
+    </svg>
+    <span>Game Companion</span>
+  </div>
+  <div class="header-actions">
+    <span class="player-chip" id="playerChip" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="playerChipName">ผู้เล่น</span></span>
+    <button type="button" class="btn btn-ghost btn-sm" id="openGuideBtn" aria-haspopup="dialog" aria-controls="obBackdrop">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .8-1 1.5v.5M12 17h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      คู่มือ
+    </button>
+  </div>
+</header>
+
+<!-- Component 1: Onboarding modal -->
+<div data-component="onboarding" class="ob-backdrop" id="obBackdrop" hidden>
+  <div class="ob-dialog" role="dialog" aria-modal="true" aria-labelledby="obTitle" id="obDialog" tabindex="-1">
+    <div class="ob-head">
+      <h2 id="obTitle">คู่มือการใช้งาน • 4 ขั้นตอน</h2>
+      <div class="row">
+        <button type="button" class="btn btn-ghost btn-icon" id="obCollapseBtn" aria-expanded="true" aria-controls="obBody" aria-label="ย่อ/ขยายคู่มือ">
+          <svg class="chev" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button type="button" class="btn btn-ghost btn-icon" id="obCloseBtn" aria-label="ปิดคู่มือ">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="progress" role="progressbar" aria-label="ความคืบหน้าคู่มือ" aria-valuemin="0" aria-valuemax="4" aria-valuenow="1" id="obProgress"><div id="obProgressFill"></div></div>
+    <div class="ob-body" id="obBody">
+      <ol class="ob-steps" id="obSteps">
+        <li data-step="1"><span class="ob-num" aria-hidden="true">1</span><div><strong>สมัคร/เข้าสู่ระบบ</strong><span class="muted small">สร้าง ID และรหัสผ่าน แล้วเข้าสู่ระบบเพื่อเริ่มใช้งาน</span></div></li>
+        <li data-step="2"><span class="ob-num" aria-hidden="true">2</span><div><strong>ค้นหาคำตอบ</strong><span class="muted small">พิมพ์คำถามควิซ ระบบจะแนะนำคำตอบพร้อมค่าความมั่นใจทันที</span></div></li>
+        <li data-step="3"><span class="ob-num" aria-hidden="true">3</span><div><strong>ดูช่วงเวลากิจกรรม</strong><span class="muted small">แบนเนอร์แจ้งเตือนจะบอกว่ากิจกรรมไหนกำลังเปิดหรือใกล้เริ่ม พร้อมนับถอยหลัง</span></div></li>
+        <li data-step="4"><span class="ob-num" aria-hidden="true">4</span><div><strong>เช็กลิสต์รับรางวัล</strong><span class="muted small">ติ๊กรายการรับรางวัลด้วยตัวเอง ระบบจะจำความคืบหน้าไว้ในเครื่องนี้</span></div></li>
+      </ol>
+      <div class="row end">
+        <button type="button" class="btn btn-ghost btn-sm" id="obPrevBtn">ย้อนกลับ</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="obNextBtn">ถัดไป</button>
+        <button type="button" class="btn btn-red" id="obCtaBtn">ไปใช้งานเลย →</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<main id="main">
+
+  <!-- Component 4a: Event window alerts -->
+  <section data-component="alerts" class="card" aria-labelledby="alertsTitle">
+    <h2 id="alertsTitle">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0" stroke="#FACC15" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      ช่วงเวลากิจกรรม
+      <span class="tag" id="alertsUpdated" aria-live="off">—</span>
+    </h2>
+    <ul class="alert-list" id="alertList" aria-live="polite"></ul>
+    <p class="muted small" id="alertsEmpty">เข้าสู่ระบบเพื่อดูการแจ้งเตือนกิจกรรม</p>
+  </section>
+
+  <!-- Component 2: Auth -->
+  <section data-component="auth" class="card" aria-labelledby="authTitle">
+    <h2 id="authTitle">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><rect x="4" y="10" width="16" height="10" rx="2" stroke="#8B5CF6" stroke-width="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3" stroke="#8B5CF6" stroke-width="2"/></svg>
+      บัญชีผู้เล่น
+    </h2>
+
+    <div id="authLoggedOut">
+      <div class="tabs" role="tablist" aria-label="เลือกโหมด">
+        <button type="button" class="tab" role="tab" id="tabLogin" aria-selected="true" aria-controls="authForm">เข้าสู่ระบบ</button>
+        <button type="button" class="tab" role="tab" id="tabRegister" aria-selected="false" aria-controls="authForm" tabindex="-1">สมัครสมาชิก</button>
+      </div>
+      <form id="authForm" role="tabpanel" aria-labelledby="tabLogin" novalidate autocomplete="on" method="post" action="#">
+        <label class="field">
+          <span>ID ผู้เล่น</span>
+          <input class="input" type="text" id="authId" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required minlength="3" maxlength="64" inputmode="text">
+        </label>
+        <label class="field" for="authPw" style="margin-bottom:0">
+          <span>รหัสผ่าน</span>
+        </label>
+        <div class="pw-wrap field">
+          <input class="input" type="password" id="authPw" name="password" autocomplete="current-password" required minlength="8" maxlength="128" aria-describedby="pwHint">
+          <button type="button" class="eye-toggle" id="eyeToggle" aria-pressed="false" aria-controls="authPw" aria-label="แสดงรหัสผ่าน">
+            <svg class="eye-open" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2"/></svg>
+            <svg class="eye-closed" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M3 3l18 18M10.6 5.1A10.6 10.6 0 0 1 12 5c6.5 0 10 7 10 7a17.6 17.6 0 0 1-3.2 4.2M6.6 6.6C3.8 8.4 2 12 2 12s3.5 7 10 7c1.8 0 3.4-.5 4.7-1.3M9.9 9.9a3 3 0 0 0 4.2 4.2" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+        <p class="muted small" id="pwHint" style="margin:-4px 0 12px">อย่างน้อย 8 ตัวอักษร</p>
+        <button type="submit" class="btn btn-red" id="authSubmit" style="width:100%">เข้าสู่ระบบ</button>
+        <p class="msg" id="authMsg" role="status" aria-live="polite"></p>
+      </form>
+    </div>
+
+    <div id="authLoggedIn" hidden>
+      <p style="margin:0 0 6px" class="muted small">เข้าสู่ระบบในชื่อ</p>
+      <p style="margin:0 0 14px;font-size:18px;font-weight:800;word-break:break-all" id="ownerName">ผู้เล่น</p>
+      <button type="button" class="btn btn-ghost" id="logoutBtn" style="width:100%">ออกจากระบบ</button>
+      <p class="msg" id="logoutMsg" role="status" aria-live="polite"></p>
+    </div>
+  </section>
+
+  <!-- Component 3: Trivia -->
+  <section data-component="trivia" class="card" aria-labelledby="triviaTitle">
+    <h2 id="triviaTitle">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="7" stroke="#8B5CF6" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="#8B5CF6" stroke-width="2" stroke-linecap="round"/></svg>
+      ค้นหาคำตอบควิซ
+      <span class="tag">Live</span>
+    </h2>
+    <form id="triviaForm" role="search" autocomplete="off" method="post" action="#">
+      <label for="triviaInput" class="sr-only">คำถามควิซ</label>
+      <div class="search-row">
+        <input class="input" type="search" id="triviaInput" name="question" maxlength="500" placeholder="พิมพ์คำถาม (อย่างน้อย 3 ตัวอักษร)" aria-describedby="triviaHint">
+        <button type="submit" class="btn btn-yellow" id="triviaSubmit">ค้นหา</button>
+      </div>
+      <p class="muted small" id="triviaHint" style="margin:6px 0 0">ค้นหาอัตโนมัติขณะพิมพ์ หรือกด “ค้นหา”</p>
+    </form>
+    <div class="answer" id="answerBox" aria-live="polite" aria-busy="false">
+      <div class="row" style="justify-content:space-between">
+        <p class="q" id="answerQ">ยังไม่มีคำถาม</p>
+        <span class="spinner" id="triviaSpinner" aria-hidden="true"></span>
+      </div>
+      <p class="a" id="answerText">—</p>
+      <div class="row" id="answerMeta"></div>
+    </div>
+  </section>
+
+  <!-- Component 4b: Manual reward claim checklist -->
+  <section data-component="checklist" class="card" aria-labelledby="checkTitle">
+    <h2 id="checkTitle">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><rect x="3" y="8" width="18" height="13" rx="2" stroke="#FACC15" stroke-width="2"/><path d="M3 12h18M12 8v13M12 8S10 3 7.5 4 9 8 12 8zm0 0s2-5 4.5-4S15 8 12 8z" stroke="#FACC15" stroke-width="2" stroke-linejoin="round"/></svg>
+      เช็กลิสต์รับรางวัล
+    </h2>
+    <div class="row" style="justify-content:space-between">
+      <span class="small muted" id="checkCount">0/0</span>
+    </div>
+    <div class="progress" role="progressbar" aria-label="ความคืบหน้าการรับรางวัล" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="checkProgress" style="margin-top:6px"><div id="checkProgressFill"></div></div>
+    <ul class="check-list" id="checkList"></ul>
+    <button type="button" class="btn btn-ghost btn-sm" id="checkReset">รีเซ็ตเช็กลิสต์</button>
+  </section>
+
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  // ---------- helpers ----------
+  var $ = function (id) { return document.getElementById(id); };
+
+  function store(kind) {
+    try { return kind === 'session' ? window.sessionStorage : window.localStorage; } catch (e) { return null; }
+  }
+  function getItem(kind, key) {
+    var s = store(kind); if (!s) return null;
+    try { return s.getItem(key); } catch (e) { return null; }
+  }
+  function setItem(kind, key, val) {
+    var s = store(kind); if (!s) return;
+    try { s.setItem(key, val); } catch (e) { /* ignore quota/private mode */ }
+  }
+  function removeItem(kind, key) {
+    var s = store(kind); if (!s) return;
+    try { s.removeItem(key); } catch (e) { /* ignore */ }
+  }
+
+  function clearChildren(el) { while (el.firstChild) el.removeChild(el.firstChild); }
+
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  }
+
+  function apiJson(method, path, body, signal) {
+    var opts = {
+      method: method,
+      credentials: 'same-origin',
+      headers: { 'Accept': 'application/json' },
+      cache: 'no-store'
+    };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    if (signal) opts.signal = signal;
+    return fetch(path, opts).then(function (res) {
+      return res.text().then(function (t) {
+        var data = null;
+        if (t) { try { data = JSON.parse(t); } catch (e) { data = null; } }
+        return { status: res.status, ok: res.ok, data: data };
+      });
+    });
+  }
+
+  // ---------- state ----------
+  var state = { loggedIn: false, owner: null, mode: 'login' };
+  var OWNER_KEY = 'gc_owner_display';
+
+  // ---------- Component 1: Onboarding ----------
+  var OB_KEY = 'gc_onboarding_dismissed';
+  var obBackdrop = $('obBackdrop');
+  var obDialog = $('obDialog');
+  var obBody = $('obBody');
+  var obCollapseBtn = $('obCollapseBtn');
+  var obSteps = Array.prototype.slice.call($('obSteps').querySelectorAll('li'));
+  var obStep = 1;
+  var lastFocus = null;
+
+  function renderObStep() {
+    obSteps.forEach(function (li, i) {
+      var n = i + 1;
+      li.classList.toggle('done', n < obStep);
+      li.classList.toggle('current', n === obStep);
+      if (n === obStep) li.setAttribute('aria-current', 'step'); else li.removeAttribute('aria-current');
+    });
+    $('obProgressFill').style.width = (obStep / 4 * 100) + '%';
+    $('obProgress').setAttribute('aria-valuenow', String(obStep));
+    $('obPrevBtn').disabled = obStep <= 1;
+    $('obNextBtn').disabled = obStep >= 4;
+  }
+
+  function focusables(root) {
+    return Array.prototype.slice.call(root.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )).filter(function (n) { return n.offsetParent !== null; });
+  }
+
+  function openOnboarding() {
+    lastFocus = document.activeElement;
+    obBackdrop.hidden = false;
+    renderObStep();
+    var f = focusables(obDialog);
+    (f.length ? f[0] : obDialog).focus();
+  }
+
+  function closeOnboarding(remember) {
+    obBackdrop.hidden = true;
+    if (remember) setItem('local', OB_KEY, '1');
+    var target = (lastFocus && document.body.contains(lastFocus)) ? lastFocus : $('openGuideBtn');
+    try { target.focus(); } catch (e) { /* ignore */ }
+  }
+
+  function setCollapsed(collapsed) {
+    obBody.hidden = collapsed;
+    obCollapseBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  }
+
+  obCollapseBtn.addEventListener('click', function () { setCollapsed(!obBody.hidden); });
+  $('obCloseBtn').addEventListener('click', function () { closeOnboarding(true); });
+  $('obCtaBtn').addEventListener('click', function () { closeOnboarding(true); });
+  $('obPrevBtn').addEventListener('click', function () { if (obStep > 1) { obStep--; renderObStep(); } });
+  $('obNextBtn').addEventListener('click', function () { if (obStep < 4) { obStep++; renderObStep(); } });
+  $('openGuideBtn').addEventListener('click', function () { setCollapsed(false); openOnboarding(); });
+  obBackdrop.addEventListener('click', function (e) { if (e.target === obBackdrop) closeOnboarding(true); });
+
+  document.addEventListener('keydown', function (e) {
+    if (obBackdrop.hidden) return;
+    if (e.key === 'Escape' || e.key === 'Esc') { e.preventDefault(); closeOnboarding(true); return; }
+    if (e.key === 'Tab') {
+      var f = focusables(obDialog);
+      if (!f.length) { e.preventDefault(); obDialog.focus(); return; }
+      var first = f[0], last = f[f.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+  });
+
+  // ---------- Component 2: Auth ----------
+  var authForm = $('authForm');
+  var authId = $('authId');
+  var authPw = $('authPw');
+  var authMsg = $('authMsg');
+  var authSubmit = $('authSubmit');
+  var tabLogin = $('tabLogin');
+  var tabRegister = $('tabRegister');
+  var eyeToggle = $('eyeToggle');
+
+  function setMsg(node, text, kind) {
+    node.textContent = text || '';
+    node.className = 'msg' + (kind ? ' ' + kind : '');
+  }
+
+  function setMode(mode) {
+    state.mode = mode;
+    var isReg = mode === 'register';
+    tabLogin.setAttribute('aria-selected', isReg ? 'false' : 'true');
+    tabRegister.setAttribute('aria-selected', isReg ? 'true' : 'false');
+    tabLogin.tabIndex = isReg ? -1 : 0;
+    tabRegister.tabIndex = isReg ? 0 : -1;
+    authForm.setAttribute('aria-labelledby', isReg ? 'tabRegister' : 'tabLogin');
+    authPw.setAttribute('autocomplete', isReg ? 'new-password' : 'current-password');
+    authSubmit.textContent = isReg ? 'สมัครสมาชิก' : 'เข้าสู่ระบบ';
+    setMsg(authMsg, '');
+  }
+  tabLogin.addEventListener('click', function () { setMode('login'); });
+  tabRegister.addEventListener('click', function () { setMode('register'); });
+  [tabLogin, tabRegister].forEach(function (t) {
+    t.addEventListener('keydown', function (e) {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        var next = t === tabLogin ? tabRegister : tabLogin;
+        setMode(next === tabRegister ? 'register' : 'login');
+        next.focus();
+      }
+    });
+  });
+
+  eyeToggle.addEventListener('click', function () {
+    var show = authPw.type === 'password';
+    authPw.type = show ? 'text' : 'password';
+    eyeToggle.setAttribute('aria-pressed', show ? 'true' : 'false');
+    eyeToggle.setAttribute('aria-label', show ? 'ซ่อนรหัสผ่าน' : 'แสดงรหัสผ่าน');
+  });
+
+  function errorText(status, data) {
+    if (status === 401) return 'ID หรือรหัสผ่านไม่ถูกต้อง';
+    if (status === 409) return 'ID นี้ถูกใช้แล้ว';
+    if (status === 429) return 'ลองใหม่ภายหลัง';
+    if (status === 400) return 'ข้อมูลไม่ถูกต้อง กรุณาตรวจสอบ ID และรหัสผ่าน';
+    if (status === 0) return 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้';
+    return 'เกิดข้อผิดพลาด (' + status + ')';
+  }
+
+  function doLogin(id, password) {
+    return apiJson('POST', '/auth/login', { id: id, password: password });
+  }
+
+  authForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var id = authId.value.trim();
+    var password = authPw.value;
+    if (!id || !password) { setMsg(authMsg, 'กรุณากรอก ID และรหัสผ่าน', 'err'); return; }
+    authSubmit.disabled = true;
+    setMsg(authMsg, 'กำลังดำเนินการ…');
+    var chain;
+    if (state.mode === 'register') {
+      chain = apiJson('POST', '/auth/register', { id: id, password: password }).then(function (r) {
+        if (r.status !== 201) return r;
+        return doLogin(id, password);
+      });
+    } else {
+      chain = doLogin(id, password);
+    }
+    chain.then(function (r) {
+      if (r.status === 200 && r.data && r.data.status === 'OK') {
+        authPw.value = '';
+        password = null;
+        var owner = (r.data && typeof r.data.owner === 'string') ? r.data.owner : id;
+        setItem('session', OWNER_KEY, owner);
+        setLoggedIn(true, owner);
+      } else {
+        setMsg(authMsg, errorText(r.status, r.data), 'err');
+      }
+    }).catch(function () {
+      setMsg(authMsg, errorText(0), 'err');
+    }).then(function () {
+      authSubmit.disabled = false;
+    });
+  });
+
+  $('logoutBtn').addEventListener('click', function () {
+    var btn = $('logoutBtn');
+    btn.disabled = true;
+    apiJson('POST', '/auth/logout', {}).then(function () {
+      setLoggedIn(false);
+    }).catch(function () {
+      setMsg($('logoutMsg'), 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้', 'err');
+    }).then(function () { btn.disabled = false; });
+  });
+
+  function setLoggedIn(on, owner, skipImmediateFetch) {
+    state.loggedIn = !!on;
+    if (on) {
+      state.owner = owner || getItem('session', OWNER_KEY) || 'ผู้เล่น';
+      $('authLoggedOut').hidden = true;
+      $('authLoggedIn').hidden = false;
+      $('ownerName').textContent = state.owner;
+      $('playerChipName').textContent = state.owner;
+      $('playerChip').classList.add('on');
+      setMsg($('logoutMsg'), '');
+      startAlertPolling(!!skipImmediateFetch);
+    } else {
+      state.owner = null;
+      removeItem('session', OWNER_KEY);
+      $('authLoggedOut').hidden = false;
+      $('authLoggedIn').hidden = true;
+      $('playerChip').classList.remove('on');
+      $('playerChipName').textContent = 'ผู้เล่น';
+      setMsg(authMsg, '');
+      stopAlertPolling();
+      renderAlerts(null);
+    }
+  }
+
+  // ---------- Component 3: Trivia ----------
+  var triviaForm = $('triviaForm');
+  var triviaInput = $('triviaInput');
+  var answerBox = $('answerBox');
+  var answerQ = $('answerQ');
+  var answerText = $('answerText');
+  var answerMeta = $('answerMeta');
+  var spinner = $('triviaSpinner');
+  var debounceTimer = null;
+  var inflight = null;
+  var lastAsked = '';
+
+  function confidenceClass(c) {
+    if (c >= 0.8) return 'badge badge-high';
+    if (c >= 0.5) return 'badge badge-mid';
+    return 'badge badge-low';
+  }
+
+  function setBusy(b) {
+    spinner.classList.toggle('on', b);
+    answerBox.setAttribute('aria-busy', b ? 'true' : 'false');
+  }
+
+  function renderAnswerMessage(q, msg) {
+    answerQ.textContent = q || 'ยังไม่มีคำถาม';
+    answerText.textContent = msg;
+    clearChildren(answerMeta);
+  }
+
+  function renderInquiry(rec) {
+    answerQ.textContent = 'คำถาม: ' + (rec && rec.question != null ? String(rec.question) : '');
+    answerText.textContent = (rec && rec.suggested_answer != null && rec.suggested_answer !== '')
+      ? String(rec.suggested_answer) : 'ไม่พบคำตอบที่ตรงกัน';
+    clearChildren(answerMeta);
+    var c = Number(rec && rec.confidence);
+    if (!isFinite(c)) c = 0;
+    c = Math.max(0, Math.min(1, c));
+    var badge = el('span', confidenceClass(c), 'ความมั่นใจ ' + Math.round(c * 100) + '%');
+    badge.setAttribute('aria-label', 'ความมั่นใจ ' + Math.round(c * 100) + ' เปอร์เซ็นต์');
+    answerMeta.appendChild(badge);
+    if (rec && rec.status != null && rec.status !== '') {
+      answerMeta.appendChild(el('span', 'badge badge-status', String(rec.status)));
+    }
+  }
+
+  function ask(question) {
+    if (inflight) { inflight.abort(); inflight = null; }
+    var q = question.trim();
+    if (q.length < 3) return;
+    lastAsked = q;
+    var ctrl = new AbortController();
+    inflight = ctrl;
+    setBusy(true);
+    apiJson('POST', '/api/inquiries', { question: q }, ctrl.signal).then(function (r) {
+      if (inflight !== ctrl) return;
+      if (r.status === 200 && r.data) {
+        renderInquiry(r.data);
+      } else if (r.status === 401) {
+        renderAnswerMessage(q, 'กรุณาเข้าสู่ระบบ');
+        if (state.loggedIn) setLoggedIn(false);
+      } else if (r.status === 429) {
+        renderAnswerMessage(q, 'ลองใหม่ภายหลัง');
+      } else {
+        renderAnswerMessage(q, 'เกิดข้อผิดพลาด (' + r.status + ')');
+      }
+    }).catch(function (err) {
+      if (err && err.name === 'AbortError') return;
+      if (inflight !== ctrl) return;
+      renderAnswerMessage(q, 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้');
+    }).then(function () {
+      if (inflight === ctrl) { inflight = null; setBusy(false); }
+    });
+  }
+
+  triviaInput.addEventListener('input', function () {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    if (inflight) { inflight.abort(); inflight = null; setBusy(false); }
+    var v = triviaInput.value;
+    if (v.trim().length < 3) return;
+    debounceTimer = setTimeout(function () {
+      debounceTimer = null;
+      if (v.trim() !== lastAsked) ask(v);
+    }, 400);
+  });
+
+  triviaForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+    var v = triviaInput.value.trim();
+    if (v.length < 3) { renderAnswerMessage(v, 'กรุณาพิมพ์อย่างน้อย 3 ตัวอักษร'); return; }
+    ask(v);
+  });
+
+  // ---------- Component 4a: Alerts ----------
+  var alertList = $('alertList');
+  var alertsEmpty = $('alertsEmpty');
+  var pollTimer = null;
+  var tickTimer = null;
+  var POLL_MS = 30000;
+
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+
+  function formatRemaining(ms) {
+    if (!isFinite(ms)) return '—';
+    if (ms <= 0) return 'หมดเวลาแล้ว';
+    var s = Math.floor(ms / 1000);
+    var d = Math.floor(s / 86400); s -= d * 86400;
+    var h = Math.floor(s / 3600); s -= h * 3600;
+    var m = Math.floor(s / 60); s -= m * 60;
+    return (d > 0 ? d + ' วัน ' : '') + pad(h) + ':' + pad(m) + ':' + pad(s);
+  }
+
+  function tick() {
+    var now = Date.now();
+    var items = alertList.querySelectorAll('[data-expires]');
+    for (var i = 0; i < items.length; i++) {
+      var t = Number(items[i].getAttribute('data-expires'));
+      items[i].textContent = 'เหลือ ' + formatRemaining(t - now);
+    }
+  }
+
+  function renderAlerts(alerts) {
+    clearChildren(alertList);
+    if (!state.loggedIn || alerts === null) {
+      alertsEmpty.textContent = 'เข้าสู่ระบบเพื่อดูการแจ้งเตือนกิจกรรม';
+      alertsEmpty.hidden = false;
+      $('alertsUpdated').textContent = '—';
+      return;
+    }
+    if (!alerts.length) {
+      alertsEmpty.textContent = 'ยังไม่มีกิจกรรมที่กำลังเปิดหรือใกล้เริ่ม';
+      alertsEmpty.hidden = false;
+    } else {
+      alertsEmpty.hidden = true;
+    }
+    alerts.forEach(function (a) {
+      if (!a || typeof a !== 'object') return;
+      var li = el('li', 'alert-item');
+      var left = el('div', 'grow');
+      left.appendChild(el('div', 'title', a.title != null ? String(a.title) : 'กิจกรรม'));
+      var cd = el('div', 'countdown');
+      var exp = Date.parse(a.expires_at);
+      if (isFinite(exp)) {
+        cd.setAttribute('data-expires', String(exp));
+        cd.textContent = 'เหลือ ' + formatRemaining(exp - Date.now());
+      } else {
+        cd.textContent = '—';
+      }
+      left.appendChild(cd);
+      var st = String(a.window_status || '');
+      var badge;
+      if (st === 'active') badge = el('span', 'badge st-active', 'กำลังเปิด');
+      else if (st === 'upcoming') badge = el('span', 'badge st-upcoming', 'ใกล้เริ่ม');
+      else badge = el('span', 'badge st-other', st || 'ไม่ทราบสถานะ');
+      li.appendChild(left);
+      li.appendChild(badge);
+      alertList.appendChild(li);
+    });
+    var d = new Date();
+    $('alertsUpdated').textContent = 'อัปเดต ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+
+  // Returns a promise resolving to true if authenticated (HTTP 200).
+  function fetchAlerts() {
+    return apiJson('GET', '/api/alerts').then(function (r) {
+      if (r.status === 200) {
+        var list = (r.data && Array.isArray(r.data.alerts)) ? r.data.alerts : [];
+        if (state.loggedIn) renderAlerts(list);
+        return { authed: true, alerts: list };
+      }
+      if (r.status === 401 && state.loggedIn) setLoggedIn(false);
+      return { authed: false };
+    }).catch(function () { return { authed: null }; });
+  }
+
+  function startAlertPolling(skipImmediate) {
+    stopAlertPolling();
+    if (!skipImmediate) fetchAlerts();
+    pollTimer = setInterval(function () {
+      if (document.hidden) return;
+      fetchAlerts();
+    }, POLL_MS);
+    tickTimer = setInterval(tick, 1000);
+  }
+
+  function stopAlertPolling() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && state.loggedIn) fetchAlerts();
+  });
+
+  // ---------- Component 4b: Checklist ----------
+  var CHECK_KEY = 'gc_reward_checklist_v1';
+  var CHECK_ITEMS = [
+    { id: 'daily_checkin', label: 'เช็กอินรายวัน' },
+    { id: 'daily_quests', label: 'ทำภารกิจประจำวันให้ครบ' },
+    { id: 'quiz_event', label: 'ตอบควิซกิจกรรม' },
+    { id: 'reward_box', label: 'รับกล่องรางวัล' },
+    { id: 'mail_rewards', label: 'เก็บของรางวัลในกล่องจดหมาย' },
+    { id: 'weekly_bonus', label: 'รับโบนัสรายสัปดาห์' }
+  ];
+  var checkList = $('checkList');
+
+  function loadChecks() {
+    var raw = getItem('local', CHECK_KEY);
+    if (!raw) return {};
+    try {
+      var o = JSON.parse(raw);
+      return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {};
+    } catch (e) { return {}; }
+  }
+  function saveChecks(obj) { setItem('local', CHECK_KEY, JSON.stringify(obj)); }
+
+  function updateCheckProgress() {
+    var boxes = checkList.querySelectorAll('input[type="checkbox"]');
+    var done = 0;
+    for (var i = 0; i < boxes.length; i++) if (boxes[i].checked) done++;
+    var pct = boxes.length ? Math.round(done / boxes.length * 100) : 0;
+    $('checkProgressFill').style.width = pct + '%';
+    $('checkProgress').setAttribute('aria-valuenow', String(pct));
+    $('checkCount').textContent = 'สำเร็จ ' + done + '/' + boxes.length + ' (' + pct + '%)';
+  }
+
+  function renderChecklist() {
+    var saved = loadChecks();
+    clearChildren(checkList);
+    CHECK_ITEMS.forEach(function (item) {
+      var li = el('li');
+      var label = el('label');
+      var cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.id = 'chk_' + item.id;
+      cb.checked = saved[item.id] === true;
+      cb.addEventListener('change', function () {
+        var cur = loadChecks();
+        cur[item.id] = cb.checked;
+        saveChecks(cur);
+        updateCheckProgress();
+      });
+      label.appendChild(cb);
+      label.appendChild(el('span', null, item.label));
+      li.appendChild(label);
+      checkList.appendChild(li);
+    });
+    updateCheckProgress();
+  }
+
+  $('checkReset').addEventListener('click', function () {
+    removeItem('local', CHECK_KEY);
+    renderChecklist();
+  });
+
+  // ---------- init ----------
+  setMode('login');
+  renderChecklist();
+  renderAlerts(null);
+  renderObStep();
+  if (getItem('local', OB_KEY) !== '1') openOnboarding();
+
+  // Lightweight auth probe: 200 from /api/alerts means an active session.
+  fetchAlerts().then(function (r) {
+    if (r && r.authed === true) {
+      setLoggedIn(true, getItem('session', OWNER_KEY) || 'ผู้เล่น', true);
+      renderAlerts(r.alerts || []);
+    }
+  });
+})();
+</script>
+</body>
+</html>

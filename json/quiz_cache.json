@@ -1,0 +1,82 @@
+[
+  {
+    "question": "What is the maximum player level?",
+    "answer": "The level cap is 80. Each new season raises it by 5.",
+    "aliases": ["max level", "level cap", "เลเวลสูงสุดคือเท่าไหร่"]
+  },
+  {
+    "question": "How many players are in a full raid party?",
+    "answer": "A full raid party has 8 players: 2 tanks, 2 healers and 4 damage dealers.",
+    "aliases": ["raid party size", "ปาร์ตี้เรดมีกี่คน"]
+  },
+  {
+    "question": "บอสตัวสุดท้ายของดันเจี้ยนถ้ำมังกรคือใคร",
+    "answer": "มังกรเพลิงอัคนี (Inferno Drake) อ่อนแอต่อธาตุน้ำแข็ง",
+    "aliases": ["บอสถ้ำมังกร", "final boss of the dragon cave"]
+  },
+  {
+    "question": "ธาตุไฟแพ้ธาตุอะไร",
+    "answer": "ธาตุไฟแพ้ธาตุน้ำ และชนะธาตุไม้",
+    "aliases": ["fire element weakness", "what is fire weak against"]
+  },
+  {
+    "question": "What does HP stand for?",
+    "answer": "HP stands for Hit Points, the amount of damage a character can take before being knocked out.",
+    "aliases": ["hp meaning", "HP ย่อมาจากอะไร"]
+  },
+  {
+    "question": "What does MP stand for?",
+    "answer": "MP stands for Mana Points, the resource used to cast skills and spells.",
+    "aliases": ["mp meaning", "MP ย่อมาจากอะไร"]
+  },
+  {
+    "question": "How long is the daily quest reset?",
+    "answer": "Daily quests reset every 24 hours at 05:00 (UTC+7).",
+    "aliases": ["daily reset time", "เควสรายวันรีเซ็ตกี่โมง"]
+  },
+  {
+    "question": "อาวุธที่หายากที่สุดในเกมคืออะไร",
+    "answer": "ดาบแห่งดวงดาว (Starfall Blade) ระดับ Mythic อัตราดรอป 0.01%",
+    "aliases": ["rarest weapon in the game"]
+  },
+  {
+    "question": "How many rarity tiers are there for items?",
+    "answer": "There are 6 rarity tiers: Common, Uncommon, Rare, Epic, Legendary and Mythic.",
+    "aliases": ["item rarity tiers", "ไอเท็มมีกี่ระดับความหายาก"]
+  },
+  {
+    "question": "What is the best class for beginners?",
+    "answer": "Knight is the most forgiving class for beginners thanks to high defense and self-healing.",
+    "aliases": ["beginner class", "อาชีพไหนเหมาะกับมือใหม่"]
+  },
+  {
+    "question": "ต้องใช้กี่ดาวในการอัปเกรดตัวละครเป็นระดับสูงสุด",
+    "answer": "ต้องใช้ทั้งหมด 6 ดาว โดยแต่ละดาวใช้ชิ้นส่วนตัวละครเพิ่มขึ้นทีละเท่าตัว",
+    "aliases": ["max star upgrade", "อัปดาวสูงสุดกี่ดาว"]
+  },
+  {
+    "question": "What is the stamina regeneration rate?",
+    "answer": "Stamina regenerates 1 point every 6 minutes, up to the cap of 240.",
+    "aliases": ["stamina regen", "สตามิน่าฟื้นกี่นาทีต่อแต้ม"]
+  },
+  {
+    "question": "When does the weekly trivia quiz start?",
+    "answer": "The weekly trivia quiz runs every day at 12:00 and 20:00 (UTC+7) for 30 minutes.",
+    "aliases": ["quiz schedule", "ควิซเริ่มกี่โมง"]
+  },
+  {
+    "question": "How do I claim event rewards?",
+    "answer": "Open the Event tab, tick each completed mission and press Claim before the claim window closes at 23:59 (UTC+7).",
+    "aliases": ["claim rewards", "รับรางวัลกิจกรรมยังไง"]
+  },
+  {
+    "question": "ค่าคริติคอลสูงสุดที่ตัวละครมีได้คือเท่าไหร่",
+    "answer": "อัตราคริติคอลสูงสุดคือ 75% ส่วนที่เกินจะไม่มีผล",
+    "aliases": ["critical rate cap", "max crit rate"]
+  },
+  {
+    "question": "Which element is strong against water?",
+    "answer": "Lightning is strong against water and deals 1.5x damage.",
+    "aliases": ["water element weakness", "ธาตุอะไรชนะธาตุน้ำ"]
+  }
+]

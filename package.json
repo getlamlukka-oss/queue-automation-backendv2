@@ -1,0 +1,14 @@
+{
+  "name": "queue-automation-backend-v2",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Game Companion Platform: auth, trivia answer cache, event-window alerts, dark gaming HUD",
+  "main": "server.js",
+  "type": "commonjs",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.js",
+    "test": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 \"tests/**/*.test.js\""
+  },
+  "license": "UNLICENSED"
+}

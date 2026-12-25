@@ -1,0 +1,59 @@
+# Game Companion Platform
+#   cp .env.example .env   # then set SESSION_SECRET
+#   docker compose up -d --build
+#   docker compose --profile backup run --rm backup   # one-off DB backup
+name: game-companion
+
+services:
+  app:
+    build: .
+    image: game-companion:local
+    env_file:
+      - .env
+    environment:
+      # Pinned inside the container; set PORT in .env to change the HOST port.
+      PORT: "3000"
+      DB_PATH: /app/data/app.db
+    ports:
+      - "${PORT:-3000}:3000"
+    volumes:
+      - app_data:/app/data
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+    # healthcheck: inherited from the Dockerfile HEALTHCHECK (GET /health)
+
+  backup:
+    image: game-companion:local
+    profiles: ["backup"]
+    depends_on:
+      app:
+        condition: service_started
+    environment:
+      KEEP: "${BACKUP_KEEP:-7}"
+    command: ["bash", "scripts/backup_db.sh", "/app/data/app.db", "/app/backups"]
+    volumes:
+      - app_data:/app/data
+      - app_backups:/app/backups
+    restart: "no"
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      disable: true
+
+volumes:
+  app_data:
+  app_backups:
