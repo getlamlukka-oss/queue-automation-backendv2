@@ -570,7 +570,23 @@ describe('Test 4: trivia cache, scheduler, webhook notifier, HUD', () => {
       assert.equal(body.question, question);
       assert.equal(body.confidence, 1);
       assert.equal(body.suggested_answer, entries[0].answer);
-      assert.equal(typeof body.status, 'string');
+      assert.equal(body.status, 'answered');
+    });
+
+    it('POST /api/inquiries with a fuzzy-only match -> pending_review, never answered', async () => {
+      const res = await postJson(ctx.base, '/api/inquiries', { question: 'what is max level in game' }, user.cookie);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.ok(body.confidence > 0 && body.confidence < 1, `confidence ${body.confidence}`);
+      assert.equal(body.status, 'pending_review');
+    });
+
+    it('POST /api/inquiries with an opposite-word question -> pending_review, not the wrong answer', async () => {
+      const res = await postJson(ctx.base, '/api/inquiries', { question: 'first boss of the dragon cave' }, user.cookie);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.status, 'pending_review');
+      assert.ok(!String(body.suggested_answer).includes('Inferno Drake'), 'must not suggest the last boss');
     });
 
     it('GET /api/alerts returns well-formed alerts', async () => {

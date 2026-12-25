@@ -345,7 +345,9 @@ function createServer(opts = {}) {
         question: question.trim(),
         suggestedAnswer: hit.answer,
         confidence: hit.confidence,
-        status: hit.matched ? 'answered' : 'pending_review',
+        // Only an exact cache hit counts as answered; fuzzy hits are suggestions
+        // that a person still has to confirm.
+        status: hit.match_type === 'exact' ? 'answered' : 'pending_review',
       });
       return send(res, 200, {
         id: rec.id,

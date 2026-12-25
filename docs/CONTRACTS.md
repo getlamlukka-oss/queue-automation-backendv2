@@ -70,9 +70,12 @@ pointer `{id, owner, ref, state, consent_status, consent_expires, created_at}`. 
 const { createQuizCache, normalize, FALLBACK_MESSAGE } = require('./src/workers/quiz_answer_cache');
 const cache = createQuizCache({ filePath, entries, minConfidence = 0.35 }); // entries overrides file; loads synchronously
 cache.size
-cache.lookup(question) // -> { matched, match_type: 'exact'|'fuzzy'|'none', question: matchedQ|null, answer, confidence /*0..1*/ }
+cache.lookup(question) // -> { matched, match_type: 'exact'|'fuzzy'|'none', question: matchedQ|null, answer, confidence /*0..1*/, needs_review }
 ```
 `json/quiz_cache.json`: `[{ "question": "...", "answer": "...", "aliases": ["..."] }]` (Thai + English OK).
+Fuzzy matches only consider variants whose opposite words (first/last, min/max, strong/weak, start/end,
+daily/weekly, element names), acronyms (HP/MP/XP…) and numbers equal the query's. `needs_review` is true for
+every non-exact result; POST /api/inquiries stores status `answered` only for exact hits, otherwise `pending_review`.
 
 ## src/queue/time_window_scheduler.js (agent_2)
 ```js
