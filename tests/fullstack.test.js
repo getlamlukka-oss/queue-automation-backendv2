@@ -653,3 +653,313 @@ describe('Test 4: trivia cache, scheduler, webhook notifier, HUD', () => {
     });
   });
 });
+
+// ---------------------------------------------------------------- Test 5
+
+// Paths in server.js that Tests 1-4 never hit: body parsing errors, unknown
+// routes, bad sessions, callback input validation, response headers.
+
+function rawRequest(base, { method = 'GET', path: p = '/', headers = {}, chunks = [] } = {}) {
+  const http = require('node:http');
+  const { hostname, port } = new URL(base);
+  return new Promise((resolve, reject) => {
+    const r = http.request({ hostname, port, method, path: p, headers }, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => (data += c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+    });
+    r.on('error', reject);
+    for (const c of chunks) r.write(c);
+    r.end();
+  });
+}
+
+describe('Test 5: uncovered HTTP paths', () => {
+  let ctx;
+  let user;
+
+  before(async () => {
+    ctx = await startApp();
+    user = await registerAndLogin(ctx.base, 'cov_user', 'Cov3rage-Pass!');
+  });
+  after(async () => {
+    if (ctx) await ctx.stop();
+  });
+
+  describe('request body parsing', () => {
+    it('malformed JSON -> 400 invalid_json', async () => {
+      const res = await fetch(ctx.base + '/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"id":',
+      });
+      assert.equal(res.status, 400);
+      assert.deepEqual(await res.json(), { error: 'invalid_json' });
+    });
+
+    it('JSON array or primitive body -> 400 invalid_json', async () => {
+      for (const body of ['[1,2]', '"text"', 'null']) {
+        const res = await fetch(ctx.base + '/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+        });
+        assert.equal(res.status, 400, `body ${body}`);
+        assert.equal((await res.json()).error, 'invalid_json');
+      }
+    });
+
+    it('body over 16 KB with Content-Length -> 413', async () => {
+      const res = await postJson(ctx.base, '/auth/login', { id: 'x', password: 'y'.repeat(17 * 1024) });
+      assert.equal(res.status, 413);
+      assert.equal((await res.json()).error, 'payload_too_large');
+    });
+
+    it('chunked body over 16 KB (no Content-Length) -> 413', async () => {
+      const res = await rawRequest(ctx.base, {
+        method: 'POST',
+        path: '/auth/login',
+        headers: { 'Content-Type': 'application/json', 'Transfer-Encoding': 'chunked' },
+        chunks: ['{"id":"x","password":"', 'y'.repeat(17 * 1024), '"}'],
+      });
+      assert.equal(res.status, 413);
+      assert.equal(JSON.parse(res.body).error, 'payload_too_large');
+    });
+
+    it('unparseable request target -> 400 bad_request', async () => {
+      const res = await rawRequest(ctx.base, { path: '//' });
+      assert.equal(res.status, 400);
+      assert.equal(JSON.parse(res.body).error, 'bad_request');
+    });
+  });
+
+  describe('auth input and sessions', () => {
+    it('register with invalid id or short password -> 400 invalid_input', async () => {
+      for (const body of [{ id: 'ab', password: 'LongEnough1' }, { id: 'ok_id', password: 'short' }, {}]) {
+        const res = await postJson(ctx.base, '/auth/register', body);
+        assert.equal(res.status, 400, JSON.stringify(body));
+        assert.equal((await res.json()).error, 'invalid_input');
+      }
+    });
+
+    it('login with missing or non-string fields -> 400 invalid_input', async () => {
+      for (const body of [{}, { id: 'cov_user' }, { id: 1, password: 'x' }]) {
+        const res = await postJson(ctx.base, '/auth/login', body);
+        assert.equal(res.status, 400, JSON.stringify(body));
+        assert.equal((await res.json()).error, 'invalid_input');
+      }
+    });
+
+    it('login for an unknown user -> 401 invalid_credentials, no cookie', async () => {
+      const res = await postJson(ctx.base, '/auth/login', { id: 'nobody_here', password: 'Whatever-123' });
+      assert.equal(res.status, 401);
+      assert.equal((await res.json()).error, 'invalid_credentials');
+      assert.equal(sidCookie(res), null);
+    });
+
+    it('forged session cookie -> 401 unauthorized', async () => {
+      const res = await getWith(ctx.base, '/api/alerts', 'sid=' + 'a'.repeat(64));
+      assert.equal(res.status, 401);
+      assert.deepEqual(await res.json(), { error: 'unauthorized' });
+    });
+
+    it('expired session -> 401 unauthorized', async () => {
+      const token = ctx.app.store.createSession(user.owner, 1);
+      await new Promise((r) => setTimeout(r, 10));
+      const res = await getWith(ctx.base, '/api/alerts', `sid=${token}`);
+      assert.equal(res.status, 401);
+      await res.text();
+    });
+
+    it('duplicate sid cookies: the first one wins', async () => {
+      const bad = await getWith(ctx.base, '/api/alerts', `sid=bogus; ${user.cookie}`);
+      assert.equal(bad.status, 401);
+      await bad.text();
+      const good = await getWith(ctx.base, '/api/alerts', `${user.cookie}; sid=bogus`);
+      assert.equal(good.status, 200);
+      await good.text();
+    });
+
+    it('logout without a cookie -> 200 and clears the cookie', async () => {
+      const res = await postJson(ctx.base, '/auth/logout', {});
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).status, 'OK');
+      const line = setCookieLines(res).find((c) => c.startsWith('sid='));
+      assert.ok(line && /Max-Age=0/.test(line), 'sid cleared with Max-Age=0');
+    });
+  });
+
+  describe('/auth/callback validation', () => {
+    it('refresh_token or id_token in the query string -> 400 before auth', async () => {
+      for (const k of ['refresh_token', 'id_token']) {
+        const res = await postJson(ctx.base, `/auth/callback?${k}=leak-me`, {});
+        assert.equal(res.status, 400, k);
+        assert.equal((await res.json()).error, 'token_in_query_string_forbidden');
+      }
+      assert.ok(!ctx.logger.lines.some((l) => l.includes('leak-me')), 'query value never logged');
+    });
+
+    it('missing, empty or oversized access_token -> 400 invalid_access_token', async () => {
+      for (const body of [{}, { access_token: '' }, { access_token: 'x'.repeat(4097) }, { access_token: 7 }]) {
+        const res = await postJson(ctx.base, '/auth/callback', body, user.cookie);
+        assert.equal(res.status, 400);
+        assert.equal((await res.json()).error, 'invalid_access_token');
+      }
+    });
+
+    it('non-string or oversized state -> 400 invalid_state', async () => {
+      for (const state of [123, 'x'.repeat(257)]) {
+        const res = await postJson(ctx.base, '/auth/callback', { access_token: 'tok', state }, user.cookie);
+        assert.equal(res.status, 400);
+        assert.equal((await res.json()).error, 'invalid_state');
+      }
+    });
+
+    it('the same token always maps to the same HMAC pointer', async () => {
+      const ids = [];
+      for (let i = 0; i < 2; i++) {
+        const res = await postJson(ctx.base, '/auth/callback', { access_token: 'same-token' }, user.cookie);
+        assert.equal(res.status, 200);
+        ids.push((await res.json()).pointer_id);
+      }
+      const refs = ids.map((id) => ctx.app.store.getPointer(user.owner, id).ref);
+      assert.equal(refs[0], refs[1]);
+      assert.match(refs[0], /^ref:[0-9a-f]{64}$/);
+    });
+
+    it(
+      'an access_token that starts with "ref:" is still HMACed, never stored raw',
+      { todo: 'BUG: pointerFromToken() stores tokens starting with "ref:" as-is (server.js)' },
+      async () => {
+        const raw = 'ref:client-supplied-value';
+        const res = await postJson(ctx.base, '/auth/callback', { access_token: raw }, user.cookie);
+        assert.equal(res.status, 200);
+        const { pointer_id: id } = await res.json();
+        assert.notEqual(ctx.app.store.getPointer(user.owner, id).ref, raw);
+      }
+    );
+  });
+
+  describe('inquiries and alerts edge cases', () => {
+    it('invalid question -> 400 invalid_question', async () => {
+      for (const question of ['', '   ', 'q'.repeat(501), 42, undefined]) {
+        const res = await postJson(ctx.base, '/api/inquiries', { question }, user.cookie);
+        assert.equal(res.status, 400, `question ${JSON.stringify(question)}`);
+        assert.equal((await res.json()).error, 'invalid_question');
+      }
+    });
+
+    it('cache miss -> pending_review with the fallback message, readable via GET', async () => {
+      const { FALLBACK_MESSAGE } = req('src/workers/quiz_answer_cache');
+      const res = await postJson(ctx.base, '/api/inquiries', { question: '  zzqx unknown thing  ' }, user.cookie);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.status, 'pending_review');
+      assert.equal(body.question, 'zzqx unknown thing', 'question is trimmed');
+      assert.equal(body.suggested_answer, FALLBACK_MESSAGE);
+      const get = await getWith(ctx.base, `/api/inquiries/${body.id}`, user.cookie);
+      assert.equal(get.status, 200);
+      const rec = await get.json();
+      assert.equal(rec.id, body.id);
+      assert.equal(rec.owner, user.owner);
+      assert.equal(rec.status, 'pending_review');
+    });
+
+    it('GET /api/inquiries/:id unauthenticated -> 401, unknown id -> 404', async () => {
+      const unauth = await getWith(ctx.base, '/api/inquiries/00000000-0000-0000-0000-000000000000');
+      assert.equal(unauth.status, 401);
+      await unauth.text();
+      const missing = await getWith(ctx.base, '/api/inquiries/00000000-0000-0000-0000-000000000000', user.cookie);
+      assert.equal(missing.status, 404);
+      assert.equal((await missing.json()).error, 'not_found');
+    });
+
+    it('GET /api/alerts unauthenticated -> 401', async () => {
+      const res = await getWith(ctx.base, '/api/alerts');
+      assert.equal(res.status, 401);
+      await res.text();
+    });
+
+    it('user alerts from the store are merged into GET /api/alerts', async () => {
+      ctx.app.store.createAlert(user.owner, {
+        title: 'my reminder',
+        windowStatus: 'upcoming',
+        expiresAt: isoIn(60 * 60 * 1000),
+      });
+      const res = await getWith(ctx.base, '/api/alerts', user.cookie);
+      const { alerts } = await res.json();
+      assert.ok(alerts.some((a) => a.title === 'my reminder' && a.window_status === 'upcoming'));
+    });
+  });
+
+  describe('routing and headers', () => {
+    it('unknown path, wrong method and bad id shape -> 404 not_found', async () => {
+      const cases = [
+        ['GET', '/nope'],
+        ['GET', '/auth/login'],
+        ['PUT', '/api/inquiries'],
+        ['DELETE', '/health'],
+        ['GET', '/api/inquiries/bad$id'],
+      ];
+      for (const [method, p] of cases) {
+        const res = await fetch(ctx.base + p, { method, headers: { Cookie: user.cookie } });
+        assert.equal(res.status, 404, `${method} ${p}`);
+        assert.equal((await res.json()).error, 'not_found');
+      }
+    });
+
+    it('JSON responses carry security headers and Cache-Control: no-store', async () => {
+      const res = await fetch(ctx.base + '/health');
+      await res.text();
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(res.headers.get('x-frame-options'), 'DENY');
+      assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+      assert.equal(res.headers.get('cache-control'), 'no-store');
+      assert.match(res.headers.get('content-type') || '', /application\/json/);
+    });
+
+    it('GET /index.html serves the HUD with a strict CSP', async () => {
+      const res = await fetch(ctx.base + '/index.html');
+      assert.equal(res.status, 200);
+      const html = await res.text();
+      assert.ok(html.includes('data-component="trivia"'));
+      const csp = res.headers.get('content-security-policy') || '';
+      assert.match(csp, /default-src 'none'/);
+      assert.match(csp, /frame-ancestors 'none'/);
+      assert.equal(res.headers.get('x-frame-options'), 'DENY');
+    });
+
+    it('429 responses carry Retry-After', async () => {
+      const app = await startApp({ limits: { loginPerIp: 1 } });
+      try {
+        const body = { id: 'nobody_x', password: 'Whatever-123' };
+        await (await postJson(app.base, '/auth/login', body)).text();
+        const res = await postJson(app.base, '/auth/login', body);
+        assert.equal(res.status, 429);
+        assert.equal((await res.json()).error, 'too_many_attempts');
+        assert.match(res.headers.get('retry-after') || '', /^\d+$/);
+      } finally {
+        await app.stop();
+      }
+    });
+  });
+
+  describe('health', () => {
+    it('GET /health -> 503 when the database ping fails', async () => {
+      const app = await startApp();
+      const orig = app.app.store.ping;
+      app.app.store.ping = () => {
+        throw new Error('db down');
+      };
+      try {
+        const res = await fetch(app.base + '/health');
+        assert.equal(res.status, 503);
+        assert.deepEqual(await res.json(), { status: 'unhealthy', db: 'disconnected' });
+      } finally {
+        app.app.store.ping = orig;
+        await app.stop();
+      }
+    });
+  });
+});
