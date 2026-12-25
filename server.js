@@ -19,7 +19,11 @@ const COOKIE_NAME = 'sid';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_QUESTION_LEN = 500;
-const FORBIDDEN_QUERY_KEYS = ['access_token', 'refresh_token', 'id_token'];
+// Any access/refresh/id token anywhere in the request target (query, path, fragment), in any case,
+// separator (_ - . none) or percent-encoding depth -> 400. Matched on the decoded, lower-cased raw URL
+// so `;` separators, `%3F` in the path, double encoding and `Access_Token` can't slip past.
+const TOKEN_IN_URL_RE = /(?:^|[^a-z0-9])(?:access|refresh|id)[^a-z0-9]{0,3}token/;
+const MAX_URL_DECODE_PASSES = 5;
 const POINTER_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const PURGE_INTERVAL_MS = 10 * 60 * 1000;
 
@@ -39,6 +43,28 @@ class HttpError extends Error {
     this.status = status;
     this.error = error;
   }
+}
+
+function decodeUrlBytes(s) {
+  // Byte-wise %XX decode; never throws on malformed UTF-8 (only ASCII letters matter here).
+  return s.replace(/%([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+}
+
+function hasTokenInUrl(rawUrl) {
+  let s = String(rawUrl || '');
+  for (let i = 0; i < MAX_URL_DECODE_PASSES; i++) {
+    const next = decodeUrlBytes(s);
+    if (next === s) break;
+    s = next;
+  }
+  return TOKEN_IN_URL_RE.test(s.toLowerCase());
+}
+
+// Log a route template, never a client-supplied path that matched nothing.
+function logPath(p) {
+  if (/^\/api\/inquiries\/[A-Za-z0-9-]{1,64}$/.test(p)) return '/api/inquiries/:id';
+  if (/^\/(?:|index\.html|health|auth\/(?:register|login|logout|callback)|api\/inquiries|api\/alerts)$/.test(p)) return p;
+  return '/<unmatched>';
 }
 
 function parseCookies(header) {
@@ -217,7 +243,7 @@ function createServer(opts = {}) {
   }
 
   function pointerFromToken(token) {
-    if (token.startsWith('ref:')) return token;
+    // Always HMAC: a client-sent "ref:<raw token>" must never be persisted verbatim.
     return 'ref:' + crypto.createHmac('sha256', secret).update(token).digest('hex');
   }
 
@@ -358,6 +384,12 @@ function createServer(opts = {}) {
   async function handler(req, res) {
     const started = Date.now();
     const method = req.method || 'GET';
+    // Runs before URL parsing, routing, auth and any log line that could echo the target.
+    if (hasTokenInUrl(req.url)) {
+      req.resume();
+      send(res, 400, { error: 'token_in_query_string_forbidden' });
+      return log.info(`[http] ${method} /<redacted> 400 ${Date.now() - started}ms`);
+    }
     let url;
     try {
       url = new URL(req.url || '/', 'http://localhost');
@@ -365,16 +397,9 @@ function createServer(opts = {}) {
       req.resume();
       return send(res, 400, { error: 'bad_request' });
     }
-    // Only the pathname is ever logged — never the query string.
-    const logLine = (status) => log.info(`[http] ${method} ${url.pathname} ${status} ${Date.now() - started}ms`);
-
-    for (const k of FORBIDDEN_QUERY_KEYS) {
-      if (url.searchParams.has(k)) {
-        req.resume();
-        send(res, 400, { error: 'token_in_query_string_forbidden' });
-        return logLine(400);
-      }
-    }
+    // Only a route template is ever logged — never the query string or an unmatched path.
+    const safePath = logPath(url.pathname);
+    const logLine = (status) => log.info(`[http] ${method} ${safePath} ${status} ${Date.now() - started}ms`);
 
     try {
       await route(req, res, url, method);
@@ -388,7 +413,7 @@ function createServer(opts = {}) {
       }
         return logLine(err.status);
       }
-      log.error(`[http] ${method} ${url.pathname} 500 ${err && err.code ? err.code : 'error'}`);
+      log.error(`[http] ${method} ${safePath} 500 ${err && err.code ? err.code : 'error'}`);
       if (!res.headersSent) send(res, 500, { error: 'internal_error' });
       else res.destroy();
     }
