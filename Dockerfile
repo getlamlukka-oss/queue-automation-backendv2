@@ -18,10 +18,13 @@ RUN set -eu; \
 # ---- Stage 2: runtime -------------------------------------------------------
 FROM node:22-bookworm-slim AS runtime
 
-# sqlite3 CLI is only for scripts/backup_db.sh (the app uses node:sqlite).
+# sqlite3 CLI is only for the backup/restore scripts (the app uses node:sqlite).
+# flock (util-linux) and gzip are already in the base image; the check fails the
+# build if that ever changes.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends sqlite3 \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ && command -v flock && command -v gzip
 
 ENV NODE_ENV=production \
     PORT=3000 \
@@ -42,7 +45,7 @@ COPY --chown=node:node scripts/ ./scripts/
 RUN mkdir -p /app/data /app/backups \
  && chown node:node /app/data /app/backups \
  && chmod 700 /app/data /app/backups \
- && chmod 755 /app/scripts/backup_db.sh
+ && chmod 755 /app/scripts/backup_db.sh /app/scripts/backup_scheduler.sh /app/scripts/restore_db.sh
 
 USER node
 

@@ -5,6 +5,8 @@ data
 backups
 *.db
 *.db-*
+*.db.gz
+*.db.pre-restore-*
 *.sqlite
 *.sqlite-*
 .env

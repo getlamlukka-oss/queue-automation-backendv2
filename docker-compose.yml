@@ -1,7 +1,8 @@
 # Game Companion Platform
 #   cp .env.example .env   # then set SESSION_SECRET
-#   docker compose up -d --build
-#   docker compose --profile backup run --rm backup   # one-off DB backup
+#   docker compose up -d --build                # app + scheduled DB backups
+#   docker compose run --rm backup bash scripts/backup_db.sh   # one-off backup now
+#   Restore: see README.md "Backup and restore".
 name: game-companion
 
 services:
@@ -30,19 +31,25 @@ services:
     stop_grace_period: 15s
     # healthcheck: inherited from the Dockerfile HEALTHCHECK (GET /health)
 
+  # Scheduled backups: scripts/backup_scheduler.sh runs scripts/backup_db.sh
+  # every BACKUP_INTERVAL_SECONDS and keeps the newest BACKUP_KEEP. It reads the
+  # live database through the shared volume (online backup, safe in WAL mode).
   backup:
     image: game-companion:local
-    profiles: ["backup"]
     depends_on:
       app:
-        condition: service_started
+        condition: service_healthy
     environment:
-      KEEP: "${BACKUP_KEEP:-7}"
-    command: ["bash", "scripts/backup_db.sh", "/app/data/app.db", "/app/backups"]
+      DB_PATH: /app/data/app.db
+      BACKUP_DIR: /app/backups
+      BACKUP_KEEP: "${BACKUP_KEEP:-7}"
+      BACKUP_INTERVAL_SECONDS: "${BACKUP_INTERVAL_SECONDS:-21600}"
+      BACKUP_COMPRESS: "${BACKUP_COMPRESS:-1}"
+    command: ["bash", "scripts/backup_scheduler.sh"]
     volumes:
       - app_data:/app/data
       - app_backups:/app/backups
-    restart: "no"
+    restart: unless-stopped
     init: true
     read_only: true
     tmpfs:
@@ -51,6 +58,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    stop_grace_period: 15s
     healthcheck:
       disable: true
 

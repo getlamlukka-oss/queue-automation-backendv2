@@ -5,6 +5,9 @@ backups/
 *.db-wal
 *.db-shm
 *.db-journal
+*.db.gz
+*.db.pre-restore-*
+.backup.lock
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
