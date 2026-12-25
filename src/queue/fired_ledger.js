@@ -20,6 +20,8 @@
  *
  * Storage: own table in the app's SQLite file, opened on its own connection so
  * it does not touch sqlite_store.js migrations / PRAGMA user_version.
+ * Close this BEFORE store.close(): a second open connection makes the store's
+ * shutdown wal_checkpoint(TRUNCATE) return SQLITE_BUSY (server.js does this).
  * The table is not owner data: it holds only window ids and timestamps.
  */
 
@@ -41,6 +43,8 @@ function createFiredLedger({ dbPath } = {}) {
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec('PRAGMA journal_mode = WAL');
+  // Match sqlite_store's cap so this connection never leaves an oversized -wal behind.
+  db.exec('PRAGMA journal_size_limit = 67108864');
   db.exec(`
     CREATE TABLE IF NOT EXISTS scheduler_fired (
       dedupe_key TEXT PRIMARY KEY,
