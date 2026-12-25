@@ -440,6 +440,35 @@
     return n;
   }
 
+  // RETRY_HELPERS_START (pure; unit-tested in tests/hud-ratelimit.test.js)
+  var RETRY_MAX_SEC = 86400;
+  // Retry-After is either delta-seconds or an HTTP-date (RFC 9110 §10.2.3).
+  function parseRetryAfter(value, nowMs) {
+    if (value === null || value === undefined) return null;
+    var s = String(value).trim();
+    if (/^\d+$/.test(s)) return Math.min(parseInt(s, 10), RETRY_MAX_SEC);
+    // All three HTTP-date forms start with a day name; Date.parse alone accepts junk like "-5".
+    if (!/^[A-Za-z]{3,9},? /.test(s)) return null;
+    var t = Date.parse(s);
+    if (isNaN(t)) return null;
+    var now = (typeof nowMs === 'number') ? nowMs : Date.now();
+    var sec = Math.ceil((t - now) / 1000);
+    return Math.max(0, Math.min(sec, RETRY_MAX_SEC));
+  }
+  function formatClock(sec) {
+    sec = Math.max(0, Math.ceil(sec));
+    var m = Math.floor(sec / 60);
+    var r = sec % 60;
+    return m + ':' + (r < 10 ? '0' : '') + r;
+  }
+  function formatWaitThai(sec) {
+    sec = Math.max(0, Math.ceil(sec));
+    if (sec < 60) return sec + ' วินาที';
+    var m = Math.ceil(sec / 60);
+    return m + ' นาที';
+  }
+  // RETRY_HELPERS_END
+
   function apiJson(method, path, body, signal) {
     var opts = {
       method: method,
@@ -453,10 +482,13 @@
     }
     if (signal) opts.signal = signal;
     return fetch(path, opts).then(function (res) {
+      var retryAfter = (res.status === 429 || res.status === 503)
+        ? parseRetryAfter(res.headers.get('Retry-After'))
+        : null;
       return res.text().then(function (t) {
         var data = null;
         if (t) { try { data = JSON.parse(t); } catch (e) { data = null; } }
-        return { status: res.status, ok: res.ok, data: data };
+        return { status: res.status, ok: res.ok, data: data, retryAfter: retryAfter };
       });
     });
   }
@@ -558,8 +590,68 @@
     tabRegister.tabIndex = isReg ? 0 : -1;
     authForm.setAttribute('aria-labelledby', isReg ? 'tabRegister' : 'tabLogin');
     authPw.setAttribute('autocomplete', isReg ? 'new-password' : 'current-password');
-    authSubmit.textContent = isReg ? 'สมัครสมาชิก' : 'เข้าสู่ระบบ';
+    authSubmit.textContent = submitLabel(mode);
     setMsg(authMsg, '');
+    renderThrottle(true);
+  }
+
+  function submitLabel(mode) { return mode === 'register' ? 'สมัครสมาชิก' : 'เข้าสู่ระบบ'; }
+
+  // ---------- 429/503 throttle (per mode, driven by the server's Retry-After) ----------
+  var THROTTLE_FALLBACK_SEC = { 429: 60, 503: 5 };
+  var throttle = { login: null, register: null }; // { until: epoch ms, status: 429|503 }
+  var throttleTimer = null;
+  var authBusy = false;
+
+  function throttleLeft(mode) {
+    var t = throttle[mode];
+    if (!t) return 0;
+    var left = Math.ceil((t.until - Date.now()) / 1000);
+    return left > 0 ? left : 0;
+  }
+
+  function throttleMessage(mode, status, sec) {
+    var wait = formatWaitThai(sec);
+    if (status === 503) return 'เซิร์ฟเวอร์ไม่ว่างชั่วคราว ลองใหม่ได้ในอีก ' + wait;
+    return mode === 'register'
+      ? 'สมัครสมาชิกถี่เกินไป ลองใหม่ได้ในอีก ' + wait
+      : 'พยายามเข้าสู่ระบบหลายครั้งเกินไป ลองใหม่ได้ในอีก ' + wait;
+  }
+
+  function startThrottle(mode, status, retryAfter) {
+    var sec = (typeof retryAfter === 'number' && retryAfter > 0) ? retryAfter : THROTTLE_FALLBACK_SEC[status];
+    var until = Date.now() + sec * 1000;
+    // Never shorten an existing lock (e.g. a 503 arriving during a 429 lock).
+    if (throttle[mode] && throttle[mode].until > until) return;
+    throttle[mode] = { until: until, status: status };
+    if (!throttleTimer) throttleTimer = setInterval(function () { renderThrottle(false); }, 1000);
+    renderThrottle(true);
+  }
+
+  // announce=true writes the (live-region) message; ticks only update the button label,
+  // so screen readers are not spammed once per second.
+  function renderThrottle(announce) {
+    var mode = state.mode;
+    var left = throttleLeft(mode);
+    if (left > 0) {
+      authSubmit.disabled = true;
+      authSubmit.textContent = 'รอ ' + formatClock(left);
+      authSubmit.setAttribute('aria-label', submitLabel(mode) + ' ใช้ได้อีกครั้งในอีก ' + formatWaitThai(left));
+      if (announce) setMsg(authMsg, throttleMessage(mode, throttle[mode].status, left), 'err');
+    } else {
+      var wasLocked = !!throttle[mode];
+      throttle[mode] = null;
+      authSubmit.disabled = authBusy;
+      authSubmit.textContent = submitLabel(mode);
+      authSubmit.removeAttribute('aria-label');
+      if (wasLocked && !announce) setMsg(authMsg, 'ลองใหม่ได้แล้ว');
+    }
+    var other = mode === 'login' ? 'register' : 'login';
+    if (throttle[other] && throttleLeft(other) === 0) throttle[other] = null;
+    if (!throttle.login && !throttle.register && throttleTimer) {
+      clearInterval(throttleTimer);
+      throttleTimer = null;
+    }
   }
   tabLogin.addEventListener('click', function () { setMode('login'); });
   tabRegister.addEventListener('click', function () { setMode('register'); });
@@ -584,7 +676,8 @@
   function errorText(status, data) {
     if (status === 401) return 'ID หรือรหัสผ่านไม่ถูกต้อง';
     if (status === 409) return 'ID นี้ถูกใช้แล้ว';
-    if (status === 429) return 'ลองใหม่ภายหลัง';
+    if (status === 429) return 'พยายามหลายครั้งเกินไป กรุณาลองใหม่ภายหลัง';
+    if (status === 503) return 'เซิร์ฟเวอร์ไม่ว่างชั่วคราว กรุณาลองใหม่อีกครั้ง';
     if (status === 400) return 'ข้อมูลไม่ถูกต้อง กรุณาตรวจสอบ ID และรหัสผ่าน';
     if (status === 0) return 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้';
     return 'เกิดข้อผิดพลาด (' + status + ')';
@@ -598,19 +691,30 @@
     e.preventDefault();
     var id = authId.value.trim();
     var password = authPw.value;
+    if (authBusy || throttleLeft(state.mode) > 0) return;
     if (!id || !password) { setMsg(authMsg, 'กรุณากรอก ID และรหัสผ่าน', 'err'); return; }
+    authBusy = true;
     authSubmit.disabled = true;
     setMsg(authMsg, 'กำลังดำเนินการ…');
+    var tag = function (from) { return function (r) { r.from = from; return r; }; };
     var chain;
     if (state.mode === 'register') {
       chain = apiJson('POST', '/auth/register', { id: id, password: password }).then(function (r) {
-        if (r.status !== 201) return r;
-        return doLogin(id, password);
+        if (r.status !== 201) return tag('register')(r);
+        return doLogin(id, password).then(tag('login'));
       });
     } else {
-      chain = doLogin(id, password);
+      chain = doLogin(id, password).then(tag('login'));
     }
     chain.then(function (r) {
+      if (r.status === 429 || r.status === 503) {
+        authBusy = false;
+        startThrottle(r.from, r.status, r.retryAfter);
+        // A throttled follow-up login (after a successful register) locks the login tab:
+        // say so here, since the visible tab may still be "register".
+        if (r.from !== state.mode) setMsg(authMsg, throttleMessage(r.from, r.status, throttleLeft(r.from)), 'err');
+        return;
+      }
       if (r.status === 200 && r.data && r.data.status === 'OK') {
         authPw.value = '';
         password = null;
@@ -623,15 +727,22 @@
     }).catch(function () {
       setMsg(authMsg, errorText(0), 'err');
     }).then(function () {
-      authSubmit.disabled = false;
+      authBusy = false;
+      renderThrottle(false);
     });
   });
 
   $('logoutBtn').addEventListener('click', function () {
     var btn = $('logoutBtn');
     btn.disabled = true;
-    apiJson('POST', '/auth/logout', {}).then(function () {
-      setLoggedIn(false);
+    setMsg($('logoutMsg'), '');
+    apiJson('POST', '/auth/logout', {}).then(function (r) {
+      if (r.ok) { setLoggedIn(false); return; }
+      // The server did not confirm the session was cleared: stay logged in and say so.
+      var why = r.status === 503 ? 'เซิร์ฟเวอร์ไม่ว่างชั่วคราว'
+        : r.status === 429 ? 'ส่งคำขอถี่เกินไป'
+        : 'เซิร์ฟเวอร์ตอบกลับผิดพลาด (' + r.status + ')';
+      setMsg($('logoutMsg'), 'ออกจากระบบไม่สำเร็จ: ' + why + ' กรุณาลองใหม่', 'err');
     }).catch(function () {
       setMsg($('logoutMsg'), 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้', 'err');
     }).then(function () { btn.disabled = false; });
