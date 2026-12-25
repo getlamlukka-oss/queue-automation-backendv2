@@ -28,6 +28,7 @@ const app = createServer({
   quizCachePath,          // default json/quiz_cache.json
   windows,                // optional array, default json/event_windows.json
   schedulerIntervalMs,    // default 30000
+  purgeIntervalMs,        // default 600000; sweeps expired pointers + sessions
   webhookUrl,             // optional
   logger,                 // {info,warn,error}; default console
   now,                    // optional () => ms, injected into scheduler
@@ -51,13 +52,15 @@ store.savePointer(owner, { ref, state, consentStatus = 'granted', consentExpires
 store.getPointer(owner, id)                  // -> row | null (purges this owner's expired first)
 store.listPointers(owner)                    // -> rows (purges this owner's expired first)
 store.deletePointer(owner, id)               // -> boolean
-store.purgeExpiredPointers(nowMs = Date.now()) // -> number of rows deleted (global sweep, the ONLY non-owner-scoped query)
+store.purgeExpiredPointers(nowMs = Date.now()) // -> number of rows deleted (global sweep by expiry; non-owner-scoped)
+store.purgeExpiredSessions(nowMs = Date.now()) // -> number of rows deleted (global sweep by expiry; non-owner-scoped)
 store.createInquiry(owner, { question, suggestedAnswer, confidence, status }) // -> record
 store.getInquiry(owner, id)                  // -> record | null
 store.listInquiries(owner)                   // -> records
 store.createAlert(owner, { title, windowStatus, expiresAt }) // -> record
 store.listAlerts(owner)                      // -> [{id,title,window_status,expires_at}] non-expired only
-store.close()
+store.walStatus()                            // -> { journalMode: 'wal', journalSizeLimit } (journal_size_limit = 64 MiB)
+store.close()                                // wal_checkpoint(TRUNCATE), then closes
 ```
 Record shapes (snake_case keys): inquiry `{id, owner, question, suggested_answer, confidence, status, created_at}`;
 pointer `{id, owner, ref, state, consent_status, consent_expires, created_at}`. ids are random UUIDs (crypto.randomUUID()).

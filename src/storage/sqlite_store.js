@@ -4,11 +4,14 @@
  * SQLite storage vault (agent_1).
  *
  * - Built-in node:sqlite (DatabaseSync), zero dependencies.
- * - PRAGMA busy_timeout = 5000, journal_mode = WAL, foreign_keys = ON.
+ * - PRAGMA busy_timeout = 5000, journal_mode = WAL, foreign_keys = ON,
+ *   journal_size_limit = 64 MiB (WAL is truncated back to this after a checkpoint).
+ * - close() runs wal_checkpoint(TRUNCATE) so a graceful shutdown leaves no WAL backlog.
  * - Idempotent migrations tracked with PRAGMA user_version.
  * - Strict owner isolation: every read/update/delete on owner data binds
  *   `owner = ?`. The only non-owner-scoped statements are the global
- *   purgeExpiredPointers() sweep and session lookup/delete by token hash.
+ *   purgeExpiredPointers() / purgeExpiredSessions() sweeps (delete by expiry
+ *   only, never read or return rows) and session lookup/delete by token hash.
  * - All SQL uses prepared statements with bound parameters only.
  */
 
@@ -27,6 +30,8 @@ const SALT_BYTES = 16;
 const ID_RE = /^[A-Za-z0-9_.-]+$/;
 const CONSENT_STATUSES = new Set(['granted', 'revoked', 'pending']);
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+// Upper bound on the -wal file left on disk after a checkpoint resets it.
+const JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024;
 
 // scrypt cost params (Node defaults made explicit). Async only: scryptSync would block the event loop.
 const SCRYPT_OPTS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
@@ -207,6 +212,8 @@ function createStore({ dbPath } = {}) {
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec('PRAGMA journal_mode = WAL');
+  // PRAGMA cannot take bound params; value is an internal integer constant.
+  db.exec(`PRAGMA journal_size_limit = ${Number(JOURNAL_SIZE_LIMIT_BYTES) | 0}`);
   db.exec('PRAGMA foreign_keys = ON');
   migrate(db);
   if (SCHEMA_VERSION !== MIGRATIONS.length) throw new Error('schema version mismatch');
@@ -222,6 +229,8 @@ function createStore({ dbPath } = {}) {
     ),
     getSession: db.prepare('SELECT owner, expires_at FROM sessions WHERE token_hash = ?'),
     deleteSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
+    // Global sweep by expiry only. No table references sessions, so one DELETE is atomic and complete.
+    purgeAllSessions: db.prepare('DELETE FROM sessions WHERE expires_at <= ?'),
 
     insertPointer: db.prepare(
       `INSERT INTO pointers (id, owner, ref, state, consent_status, consent_expires, created_at)
@@ -334,6 +343,13 @@ function createStore({ dbPath } = {}) {
     ensureOpen();
     if (typeof token !== 'string' || token.length === 0) return;
     stmt.deleteSession.run(sha256Hex(token));
+  }
+
+  function purgeExpiredSessions(nowMs = Date.now()) {
+    ensureOpen();
+    const ms = Number(nowMs);
+    if (!Number.isFinite(ms)) throw invalid('nowMs must be a number');
+    return Number(stmt.purgeAllSessions.run(Math.floor(ms)).changes);
   }
 
   // --- pointers -------------------------------------------------------------
@@ -466,9 +482,24 @@ function createStore({ dbPath } = {}) {
   }
 
   // --- lifecycle ------------------------------------------------------------
+  function walStatus() {
+    ensureOpen();
+    return {
+      journalMode: String(db.prepare('PRAGMA journal_mode').get().journal_mode).toLowerCase(),
+      journalSizeLimit: Number(db.prepare('PRAGMA journal_size_limit').get().journal_size_limit),
+    };
+  }
+
   function close() {
     if (closed) return;
     closed = true;
+    try {
+      // Best effort: fold the WAL into the main file and truncate it to 0 bytes.
+      // Returns busy=1 (no throw) if a reader blocks it; busy_timeout bounds the wait.
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // never block shutdown on a checkpoint failure
+    }
     try {
       db.close();
     } catch (err) {
@@ -488,11 +519,13 @@ function createStore({ dbPath } = {}) {
     listPointers,
     deletePointer,
     purgeExpiredPointers,
+    purgeExpiredSessions,
     createInquiry,
     getInquiry,
     listInquiries,
     createAlert,
     listAlerts,
+    walStatus,
     close,
     get isOpen() {
       return !closed;

@@ -113,6 +113,7 @@ function createServer(opts = {}) {
     windows,
     windowsPath = path.join(ROOT, 'json', 'event_windows.json'),
     schedulerIntervalMs = 30000,
+    purgeIntervalMs = PURGE_INTERVAL_MS,
     webhookUrl,
     logger = console,
     now,
@@ -132,6 +133,9 @@ function createServer(opts = {}) {
   };
 
   if (!dbPath) throw new Error('createServer: dbPath is required');
+  if (!Number.isFinite(purgeIntervalMs) || purgeIntervalMs < 10) {
+    throw new Error('createServer: purgeIntervalMs must be a number >= 10');
+  }
   const isProd = nodeEnv === 'production';
   let secret = sessionSecret;
   if (!secret || String(secret).length < 32) {
@@ -429,17 +433,23 @@ function createServer(opts = {}) {
         server.off('error', reject);
         scheduler.start();
         purgeTimer = setInterval(() => {
+          // Independent try blocks: one sweep failing must not stall the others.
           try {
             store.purgeExpiredPointers();
           } catch (e) {
-            log.warn(`[purge] failed ${e && e.code ? e.code : ''}`);
+            log.warn(`[purge] pointers failed ${e && e.code ? e.code : ''}`);
+          }
+          try {
+            store.purgeExpiredSessions();
+          } catch (e) {
+            log.warn(`[purge] sessions failed ${e && e.code ? e.code : ''}`);
           }
           try {
             firedLedger.prune(now ? Number(now()) : Date.now());
           } catch (e) {
             log.warn(`[purge] fired ledger prune failed ${e && e.code ? e.code : ''}`);
           }
-        }, PURGE_INTERVAL_MS);
+        }, purgeIntervalMs);
         purgeTimer.unref();
         resolve({ port: server.address().port });
       });
