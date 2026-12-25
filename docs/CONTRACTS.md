@@ -95,3 +95,10 @@ redact(value)           // deep copy; keys /token|pointer|secret|password|author
 ## public/index.html (agent_3)
 Single file, inline CSS/JS, no external resources. Section markers for smoke test:
 `data-component="onboarding" | "auth" | "trivia" | "alerts" | "checklist"`.
+
+## Auth hardening (PR #1 follow-up)
+- Password hashing is async `crypto.scrypt` (N=16384, r=8, p=1); `hashPassword`, `verifyPassword`, `store.createUser`, `store.verifyUser` return Promises.
+- scrypt jobs go through a semaphore (`hashConcurrency` 2, `hashMaxQueue` 64) so they can't fill the libuv threadpool; queue full -> 503 + `Retry-After: 1`.
+- Login: counted before hashing, per IP (30 / 15 min, all attempts) and per ID (10 / 15 min from any IP, reset on success) -> 429 + `Retry-After`. Register: 20 / hour per IP.
+- Client IP: socket address unless `TRUST_PROXY=N` (N trusted hops; client = N-th entry from the right of X-Forwarded-For + socket).
+- `src/security/rate_limiter.js`: `createRateLimiter`, `clientIp`, `normalizeIp`, `createSemaphore`. Limits are tunable via `createServer({ limits, trustProxy })`.

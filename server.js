@@ -12,6 +12,7 @@ const { createStore } = require('./src/storage/sqlite_store');
 const { createQuizCache } = require('./src/workers/quiz_answer_cache');
 const { createScheduler, loadWindows } = require('./src/queue/time_window_scheduler');
 const { createWebhookNotifier } = require('./src/workers/webhook_notifier');
+const { createRateLimiter, clientIp, createSemaphore } = require('./src/security/rate_limiter');
 
 const ROOT = __dirname;
 const COOKIE_NAME = 'sid';
@@ -19,8 +20,6 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_QUESTION_LEN = 500;
 const FORBIDDEN_QUERY_KEYS = ['access_token', 'refresh_token', 'id_token'];
-const LOGIN_WINDOW_MS = 15 * 60 * 1000;
-const LOGIN_MAX_FAILS = 10;
 const POINTER_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const PURGE_INTERVAL_MS = 10 * 60 * 1000;
 
@@ -117,7 +116,19 @@ function createServer(opts = {}) {
     logger = console,
     now,
     fetchImpl,
+    trustProxy = 0, // number of trusted reverse-proxy hops; 0 = ignore X-Forwarded-For
+    limits = {},
   } = opts;
+  const lim = {
+    windowMs: 15 * 60 * 1000,
+    loginPerIp: 30, // all attempts from one IP per window (counted before hashing)
+    loginPerId: 10, // attempts against one ID per window from any IP; reset on success
+    registerWindowMs: 60 * 60 * 1000,
+    registerPerIp: 20,
+    hashConcurrency: 2, // concurrent scrypt jobs (libuv threadpool default is 4)
+    hashMaxQueue: 64, // waiting scrypt jobs before 503
+    ...limits,
+  };
 
   if (!dbPath) throw new Error('createServer: dbPath is required');
   const isProd = nodeEnv === 'production';
@@ -151,7 +162,19 @@ function createServer(opts = {}) {
   });
 
   const indexHtmlPath = path.join(ROOT, 'public', 'index.html');
-  const loginFails = new Map(); // key -> { count, first }
+  const loginIpLimiter = createRateLimiter({ windowMs: lim.windowMs, max: lim.loginPerIp });
+  const loginIdLimiter = createRateLimiter({ windowMs: lim.windowMs, max: lim.loginPerId });
+  const registerIpLimiter = createRateLimiter({ windowMs: lim.registerWindowMs, max: lim.registerPerIp });
+  const hashSem = createSemaphore({ concurrency: lim.hashConcurrency, maxQueue: lim.hashMaxQueue });
+
+  async function hashJob(fn) {
+    try {
+      return await hashSem.run(fn);
+    } catch (err) {
+      if (err && err.code === 'BUSY') throw new HttpError(503, 'server_busy');
+      throw err;
+    }
+  }
 
   function cookieHeader(value, maxAgeSec) {
     const parts = [
@@ -193,25 +216,6 @@ function createServer(opts = {}) {
     return owner;
   }
 
-  function loginKey(req, id) {
-    return `${req.socket.remoteAddress || '?'}|${String(id).toLowerCase()}`;
-  }
-  function loginBlocked(key) {
-    const e = loginFails.get(key);
-    if (!e) return false;
-    if (Date.now() - e.first > LOGIN_WINDOW_MS) {
-      loginFails.delete(key);
-      return false;
-    }
-    return e.count >= LOGIN_MAX_FAILS;
-  }
-  function loginFailed(key) {
-    const e = loginFails.get(key);
-    if (!e || Date.now() - e.first > LOGIN_WINDOW_MS) loginFails.set(key, { count: 1, first: Date.now() });
-    else e.count += 1;
-    if (loginFails.size > 10000) loginFails.clear(); // bound memory
-  }
-
   function pointerFromToken(token) {
     if (token.startsWith('ref:')) return token;
     return 'ref:' + crypto.createHmac('sha256', secret).update(token).digest('hex');
@@ -243,8 +247,11 @@ function createServer(opts = {}) {
 
     if (method === 'POST' && p === '/auth/register') {
       const { id, password } = await readJsonBody(req);
+      if (registerIpLimiter.hit(clientIp(req, trustProxy)) > lim.registerPerIp) {
+        throw new HttpError(429, 'too_many_attempts');
+      }
       try {
-        const { owner } = store.createUser(id, password);
+        const { owner } = await hashJob(() => store.createUser(id, password));
         return send(res, 201, { status: 'OK', owner });
       } catch (err) {
         if (err && err.code === 'USER_EXISTS') throw new HttpError(409, 'user_exists');
@@ -256,14 +263,15 @@ function createServer(opts = {}) {
     if (method === 'POST' && p === '/auth/login') {
       const { id, password } = await readJsonBody(req);
       if (typeof id !== 'string' || typeof password !== 'string') throw new HttpError(400, 'invalid_input');
-      const key = loginKey(req, id);
-      if (loginBlocked(key)) throw new HttpError(429, 'too_many_attempts');
-      const owner = store.verifyUser(id, password);
-      if (!owner) {
-        loginFailed(key);
-        throw new HttpError(401, 'invalid_credentials');
+      // Count BEFORE hashing so parallel requests can't all slip past the check (no TOCTOU window).
+      const ip = clientIp(req, trustProxy);
+      const idKey = id.trim().toLowerCase().slice(0, 64);
+      if (loginIpLimiter.hit(ip) > lim.loginPerIp || loginIdLimiter.hit(idKey) > lim.loginPerId) {
+        throw new HttpError(429, 'too_many_attempts');
       }
-      loginFails.delete(key);
+      const owner = await hashJob(() => store.verifyUser(id, password));
+      if (!owner) throw new HttpError(401, 'invalid_credentials');
+      loginIdLimiter.reset(idKey);
       const token = store.createSession(owner, SESSION_TTL_MS);
       return send(res, 200, { status: 'OK', owner }, {
         'Set-Cookie': cookieHeader(token, Math.floor(SESSION_TTL_MS / 1000)),
@@ -373,7 +381,11 @@ function createServer(opts = {}) {
       logLine(res.statusCode);
     } catch (err) {
       if (err instanceof HttpError) {
-        if (!res.headersSent) send(res, err.status, { error: err.error });
+        if (!res.headersSent) {
+        const extra = err.status === 429 ? { 'Retry-After': String(Math.ceil(lim.windowMs / 1000)) }
+          : err.status === 503 ? { 'Retry-After': '1' } : {};
+        send(res, err.status, { error: err.error }, extra);
+      }
         return logLine(err.status);
       }
       log.error(`[http] ${method} ${url.pathname} 500 ${err && err.code ? err.code : 'error'}`);
@@ -438,6 +450,7 @@ if (require.main === module) {
     sessionSecret: process.env.SESSION_SECRET,
     nodeEnv: process.env.NODE_ENV,
     webhookUrl: process.env.WEBHOOK_URL || undefined,
+    trustProxy: Number(process.env.TRUST_PROXY) || 0,
   });
   const port = Number(process.env.PORT) || 3000;
   app

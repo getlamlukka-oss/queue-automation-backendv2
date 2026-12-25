@@ -28,8 +28,21 @@ const ID_RE = /^[A-Za-z0-9_.-]+$/;
 const CONSENT_STATUSES = new Set(['granted', 'revoked', 'pending']);
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-// Precomputed dummy hash so verifyUser() on an unknown id still costs one scrypt.
-const DUMMY_HASH = hashPassword(crypto.randomBytes(18).toString('hex'));
+// scrypt cost params (Node defaults made explicit). Async only: scryptSync would block the event loop.
+const SCRYPT_OPTS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+
+function scryptAsync(password, salt) {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, SCRYPT_KEYLEN, SCRYPT_OPTS, (err, key) => (err ? reject(err) : resolve(key)));
+  });
+}
+
+// Lazily computed dummy hash so verifyUser() on an unknown id still costs one scrypt.
+let dummyHashPromise = null;
+function dummyHash() {
+  if (!dummyHashPromise) dummyHashPromise = hashPassword(crypto.randomBytes(18).toString('hex'));
+  return dummyHashPromise;
+}
 
 function codedError(code, message) {
   const err = new Error(message);
@@ -45,16 +58,16 @@ function invalid(message) {
 // Password hashing
 // ---------------------------------------------------------------------------
 
-/** Returns "saltHex:hashHex" using scrypt with a 16-byte random salt. */
-function hashPassword(password) {
+/** Async. Resolves "saltHex:hashHex" using scrypt with a 16-byte random salt. */
+async function hashPassword(password) {
   if (typeof password !== 'string') throw invalid('password must be a string');
   const salt = crypto.randomBytes(SALT_BYTES);
-  const hash = crypto.scryptSync(password, salt, SCRYPT_KEYLEN);
+  const hash = await scryptAsync(password, salt);
   return `${salt.toString('hex')}:${hash.toString('hex')}`;
 }
 
-/** Timing-safe comparison of password against a "saltHex:hashHex" string. */
-function verifyPassword(password, stored) {
+/** Async. Timing-safe comparison of password against a "saltHex:hashHex" string. */
+async function verifyPassword(password, stored) {
   if (typeof password !== 'string' || typeof stored !== 'string') return false;
   const parts = stored.split(':');
   if (parts.length !== 2) return false;
@@ -63,7 +76,7 @@ function verifyPassword(password, stored) {
   const salt = Buffer.from(saltHex, 'hex');
   const expected = Buffer.from(hashHex, 'hex');
   if (salt.length === 0 || expected.length !== SCRYPT_KEYLEN) return false;
-  const actual = crypto.scryptSync(password, salt, SCRYPT_KEYLEN);
+  const actual = await scryptAsync(password, salt);
   if (actual.length !== expected.length) return false;
   return crypto.timingSafeEqual(actual, expected);
 }
@@ -265,11 +278,13 @@ function createStore({ dbPath } = {}) {
   }
 
   // --- users ----------------------------------------------------------------
-  function createUser(id, password) {
+  async function createUser(id, password) {
     ensureOpen();
     validateUserId(id);
     validatePassword(password);
-    const hash = hashPassword(password);
+    if (stmt.getUserHash.get(id)) throw codedError('USER_EXISTS', 'user already exists'); // skip scrypt on obvious dup
+    const hash = await hashPassword(password);
+    ensureOpen(); // store may have closed while hashing
     try {
       stmt.insertUser.run(id, hash, nowIso(Date.now()));
     } catch (err) {
@@ -281,14 +296,14 @@ function createStore({ dbPath } = {}) {
     return { owner: id };
   }
 
-  function verifyUser(id, password) {
+  async function verifyUser(id, password) {
     ensureOpen();
     const row = typeof id === 'string' ? stmt.getUserHash.get(id) : undefined;
     if (!row) {
-      verifyPassword(typeof password === 'string' ? password : '', DUMMY_HASH); // timing equalization
+      await verifyPassword(typeof password === 'string' ? password : '', await dummyHash()); // timing equalization
       return null;
     }
-    return verifyPassword(password, row.password_hash) ? id : null;
+    return (await verifyPassword(password, row.password_hash)) ? id : null;
   }
 
   // --- sessions -------------------------------------------------------------
