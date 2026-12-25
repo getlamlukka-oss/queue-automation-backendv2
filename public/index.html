@@ -136,6 +136,7 @@
     color: var(--text);
   }
   .input:focus { border-color: var(--violet); outline: none; box-shadow: var(--focus); }
+  .input:disabled { opacity: .55; cursor: not-allowed; }
   .pw-wrap { position: relative; }
   .pw-wrap .input { padding-right: 48px; }
   .eye-toggle {
@@ -377,10 +378,10 @@
     <form id="triviaForm" role="search" autocomplete="off" method="post" action="#">
       <label for="triviaInput" class="sr-only">คำถามควิซ</label>
       <div class="search-row">
-        <input class="input" type="search" id="triviaInput" name="question" maxlength="500" placeholder="พิมพ์คำถาม (อย่างน้อย 3 ตัวอักษร)" aria-describedby="triviaHint">
-        <button type="submit" class="btn btn-yellow" id="triviaSubmit">ค้นหา</button>
+        <input class="input" type="search" id="triviaInput" name="question" maxlength="500" placeholder="เข้าสู่ระบบก่อนเพื่อค้นหา" aria-describedby="triviaHint" disabled>
+        <button type="submit" class="btn btn-yellow" id="triviaSubmit" disabled>ค้นหา</button>
       </div>
-      <p class="muted small" id="triviaHint" style="margin:6px 0 0">ค้นหาอัตโนมัติขณะพิมพ์ หรือกด “ค้นหา”</p>
+      <p class="muted small" id="triviaHint" style="margin:6px 0 0">เข้าสู่ระบบก่อน จึงจะค้นหาคำตอบได้</p>
     </form>
     <div class="answer" id="answerBox" aria-live="polite" aria-busy="false">
       <div class="row" style="justify-content:space-between">
@@ -647,6 +648,7 @@
       $('playerChipName').textContent = state.owner;
       $('playerChip').classList.add('on');
       setMsg($('logoutMsg'), '');
+      setTriviaEnabled(true);
       startAlertPolling(!!skipImmediateFetch);
     } else {
       state.owner = null;
@@ -656,6 +658,7 @@
       $('playerChip').classList.remove('on');
       $('playerChipName').textContent = 'ผู้เล่น';
       setMsg(authMsg, '');
+      setTriviaEnabled(false);
       stopAlertPolling();
       renderAlerts(null);
     }
@@ -669,9 +672,34 @@
   var answerText = $('answerText');
   var answerMeta = $('answerMeta');
   var spinner = $('triviaSpinner');
+  var triviaSubmit = $('triviaSubmit');
+  var triviaHint = $('triviaHint');
   var debounceTimer = null;
   var inflight = null;
   var lastAsked = '';
+
+  // Thai labels for every inquiry status the backend can store
+  // (server.js: 'answered' for exact hits, 'pending_review' otherwise; sqlite_store default: 'open').
+  var INQUIRY_STATUS_LABELS = {"answered": "ตอบแล้ว", "pending_review": "รอตรวจสอบ", "open": "รอดำเนินการ"};
+
+  function statusLabel(s) {
+    var k = String(s);
+    return Object.prototype.hasOwnProperty.call(INQUIRY_STATUS_LABELS, k) ? INQUIRY_STATUS_LABELS[k] : k;
+  }
+
+  // The search box stays disabled until a session is confirmed, so no
+  // /api/inquiries request goes out without auth (server answers 401).
+  function setTriviaEnabled(on) {
+    triviaInput.disabled = !on;
+    triviaSubmit.disabled = !on;
+    triviaInput.placeholder = on ? 'พิมพ์คำถาม (อย่างน้อย 3 ตัวอักษร)' : 'เข้าสู่ระบบก่อนเพื่อค้นหา';
+    triviaHint.textContent = on ? 'ค้นหาอัตโนมัติขณะพิมพ์ หรือกด “ค้นหา”' : 'เข้าสู่ระบบก่อน จึงจะค้นหาคำตอบได้';
+    if (!on) {
+      if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+      if (inflight) { inflight.abort(); inflight = null; setBusy(false); }
+      lastAsked = '';
+    }
+  }
 
   function confidenceClass(c) {
     if (c >= 0.8) return 'badge badge-high';
@@ -702,7 +730,7 @@
     badge.setAttribute('aria-label', 'ความมั่นใจ ' + Math.round(c * 100) + ' เปอร์เซ็นต์');
     answerMeta.appendChild(badge);
     if (rec && rec.status != null && rec.status !== '') {
-      answerMeta.appendChild(el('span', 'badge badge-status', String(rec.status)));
+      answerMeta.appendChild(el('span', 'badge badge-status', statusLabel(rec.status)));
     }
   }
 
@@ -710,6 +738,7 @@
     if (inflight) { inflight.abort(); inflight = null; }
     var q = question.trim();
     if (q.length < 3) return;
+    if (!state.loggedIn) { renderAnswerMessage(q, 'กรุณาเข้าสู่ระบบก่อนค้นหา'); return; }
     lastAsked = q;
     var ctrl = new AbortController();
     inflight = ctrl;
@@ -738,6 +767,7 @@
   triviaInput.addEventListener('input', function () {
     if (debounceTimer) clearTimeout(debounceTimer);
     if (inflight) { inflight.abort(); inflight = null; setBusy(false); }
+    if (!state.loggedIn) return;
     var v = triviaInput.value;
     if (v.trim().length < 3) return;
     debounceTimer = setTimeout(function () {

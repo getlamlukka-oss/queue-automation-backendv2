@@ -612,6 +612,38 @@ describe('Test 4: trivia cache, scheduler, webhook notifier, HUD', () => {
       }
     });
 
+    it('HUD keeps trivia search disabled until login and never sends it unauthenticated', async () => {
+      const html = await (await fetch(ctx.base + '/')).text();
+      const input = /<input[^>]*id="triviaInput"[^>]*>/.exec(html);
+      assert.ok(input, 'trivia input present');
+      assert.match(input[0], /\sdisabled(\s|>|=)/, 'trivia input disabled by default');
+      const btn = /<button[^>]*id="triviaSubmit"[^>]*>/.exec(html);
+      assert.ok(btn, 'trivia submit present');
+      assert.match(btn[0], /\sdisabled(\s|>|=)/, 'trivia submit disabled by default');
+      // ask() must bail out before calling /api/inquiries when not logged in.
+      const askFn = /function ask\(question\) \{([\s\S]*?)\n  \}\n/.exec(html);
+      assert.ok(askFn, 'ask() found');
+      const guardAt = askFn[1].indexOf('if (!state.loggedIn)');
+      const fetchAt = askFn[1].indexOf("'/api/inquiries'");
+      assert.ok(guardAt !== -1 && fetchAt !== -1 && guardAt < fetchAt, 'auth guard precedes inquiry request');
+      assert.ok(html.includes('setTriviaEnabled(true)') && html.includes('setTriviaEnabled(false)'));
+    });
+
+    it('HUD maps every inquiry status the server can return to a Thai label', async () => {
+      const html = await (await fetch(ctx.base + '/')).text();
+      const m = /var INQUIRY_STATUS_LABELS = (\{[^}]*\});/.exec(html);
+      assert.ok(m, 'status label map present');
+      const labels = JSON.parse(m[1]);
+      const src = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+      const used = /status:[^,\n]*\?\s*'([a-z_]+)'\s*:\s*'([a-z_]+)'/.exec(src);
+      assert.ok(used, 'server status values found');
+      for (const s of [used[1], used[2], 'open']) {
+        assert.equal(typeof labels[s], 'string', `label for ${s}`);
+        assert.match(labels[s], /[\u0E00-\u0E7F]/, `Thai label for ${s}`);
+      }
+      assert.ok(!html.includes("'badge badge-status', String(rec.status)"), 'no raw status badge');
+    });
+
     it('GET /health -> 200 {status:"healthy", db:"connected"}', async () => {
       const res = await fetch(ctx.base + '/health');
       assert.equal(res.status, 200);
