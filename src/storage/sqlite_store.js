@@ -223,6 +223,8 @@ function createStore({ dbPath } = {}) {
 
     insertUser: db.prepare('INSERT INTO users (id, password_hash, created_at) VALUES (?, ?, ?)'),
     getUserHash: db.prepare('SELECT password_hash FROM users WHERE id = ?'),
+    // Login limiter keys are case-folded, so case-variant IDs would share (and reset) one counter.
+    userIdTakenNoCase: db.prepare('SELECT 1 AS x FROM users WHERE lower(id) = lower(?) LIMIT 1'),
 
     insertSession: db.prepare(
       'INSERT INTO sessions (token_hash, owner, expires_at, created_at) VALUES (?, ?, ?, ?)'
@@ -291,9 +293,10 @@ function createStore({ dbPath } = {}) {
     ensureOpen();
     validateUserId(id);
     validatePassword(password);
-    if (stmt.getUserHash.get(id)) throw codedError('USER_EXISTS', 'user already exists'); // skip scrypt on obvious dup
+    if (stmt.userIdTakenNoCase.get(id)) throw codedError('USER_EXISTS', 'user already exists'); // also blocks case variants
     const hash = await hashPassword(password);
     ensureOpen(); // store may have closed while hashing
+    if (stmt.userIdTakenNoCase.get(id)) throw codedError('USER_EXISTS', 'user already exists'); // raced while hashing
     try {
       stmt.insertUser.run(id, hash, nowIso(Date.now()));
     } catch (err) {

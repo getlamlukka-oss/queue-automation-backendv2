@@ -13,7 +13,7 @@ const { createQuizCache } = require('./src/workers/quiz_answer_cache');
 const { createScheduler, loadWindows } = require('./src/queue/time_window_scheduler');
 const { createFiredLedger } = require('./src/queue/fired_ledger');
 const { createWebhookNotifier } = require('./src/workers/webhook_notifier');
-const { createRateLimiter, clientIp, createSemaphore } = require('./src/security/rate_limiter');
+const { createRateLimiter, clientIp, createSemaphore, ipBucket } = require('./src/security/rate_limiter');
 
 const ROOT = __dirname;
 const COOKIE_NAME = 'sid';
@@ -241,7 +241,6 @@ function createServer(opts = {}) {
   }
 
   function pointerFromToken(token) {
-    if (token.startsWith('ref:')) return token;
     return 'ref:' + crypto.createHmac('sha256', secret).update(token).digest('hex');
   }
 
@@ -271,7 +270,7 @@ function createServer(opts = {}) {
 
     if (method === 'POST' && p === '/auth/register') {
       const { id, password } = await readJsonBody(req);
-      if (registerIpLimiter.hit(clientIp(req, trustProxy)) > lim.registerPerIp) {
+      if (registerIpLimiter.hit(ipBucket(clientIp(req, trustProxy))) > lim.registerPerIp) {
         throw new HttpError(429, 'too_many_attempts');
       }
       try {
@@ -288,7 +287,7 @@ function createServer(opts = {}) {
       const { id, password } = await readJsonBody(req);
       if (typeof id !== 'string' || typeof password !== 'string') throw new HttpError(400, 'invalid_input');
       // Count BEFORE hashing so parallel requests can't all slip past the check (no TOCTOU window).
-      const ip = clientIp(req, trustProxy);
+      const ip = ipBucket(clientIp(req, trustProxy));
       const idKey = id.trim().toLowerCase().slice(0, 64);
       if (loginIpLimiter.hit(ip) > lim.loginPerIp || loginIdLimiter.hit(idKey) > lim.loginPerId) {
         throw new HttpError(429, 'too_many_attempts');
@@ -410,6 +409,8 @@ function createServer(opts = {}) {
         if (!res.headersSent) {
         const extra = err.status === 429 ? { 'Retry-After': String(Math.ceil(lim.windowMs / 1000)) }
           : err.status === 503 ? { 'Retry-After': '1' } : {};
+        // Body not fully read (401 before body, 413, 415): close instead of draining it.
+        if (!req.complete) extra.Connection = 'close';
         send(res, err.status, { error: err.error }, extra);
       }
         return logLine(err.status);

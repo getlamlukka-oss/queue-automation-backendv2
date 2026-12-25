@@ -127,4 +127,14 @@ function createSemaphore({ concurrency = 2, maxQueue = 64 } = {}) {
   };
 }
 
-module.exports = { createRateLimiter, clientIp, normalizeIp, createSemaphore };
+/** Rate-limit key: IPv4 as-is, IPv6 bucketed to its /64 (one subscriber usually owns the whole /64). */
+function ipBucket(ip) {
+  if (!net.isIPv6(ip)) return ip;
+  const [head, tail = ''] = ip.split('::');
+  const h = head ? head.split(':') : [];
+  const t = tail ? tail.split(':') : [];
+  const full = [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t];
+  return full.slice(0, 4).map((x) => x.toLowerCase().padStart(4, '0')).join(':') + '::/64';
+}
+
+module.exports = { createRateLimiter, clientIp, normalizeIp, createSemaphore, ipBucket };
