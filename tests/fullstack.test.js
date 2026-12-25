@@ -524,6 +524,51 @@ describe('Test 4: trivia cache, scheduler, webhook notifier, HUD', () => {
       assert.equal(r.delivered, false);
     });
 
+    it('never follows redirects: 302/307 are failures and nothing reaches the Location host', async () => {
+      const http = require('node:http');
+      const listen = (handler) =>
+        new Promise((resolve) => {
+          const s = http.createServer(handler);
+          s.listen(0, '127.0.0.1', () => resolve(s));
+        });
+      const stolen = [];
+      const other = await listen((q, s) => {
+        q.resume();
+        q.on('end', () => {
+          stolen.push(q.method);
+          s.end('ok');
+        });
+      });
+      const otherUrl = `http://127.0.0.1:${other.address().port}/elsewhere`;
+      try {
+        for (const code of [302, 307]) {
+          const hook = await listen((q, s) => {
+            q.resume();
+            q.on('end', () => {
+              s.writeHead(code, { location: otherUrl });
+              s.end();
+            });
+          });
+          try {
+            const n = createWebhookNotifier({
+              url: `http://127.0.0.1:${hook.address().port}/hook`,
+              logger: quiet,
+              sleep: async () => {},
+            });
+            const r = await n.notify({ event: 'window_alert', data: { id: 'quiz-midday' } });
+            assert.equal(r.delivered, false, `${code} must not count as delivered`);
+            assert.equal(r.status, code);
+            assert.equal(r.attempts, 1, `${code} is not retryable`);
+          } finally {
+            await new Promise((resolve) => hook.close(resolve));
+          }
+        }
+        assert.deepEqual(stolen, [], 'redirect target must never be contacted');
+      } finally {
+        await new Promise((resolve) => other.close(resolve));
+      }
+    });
+
     it('redact() removes token / pointer / bearer values', () => {
       const input = { access_token: 'x', nested: { pointer: 'ref:abc' }, note: 'Bearer abc' };
       const out = redact(input);

@@ -18,6 +18,11 @@
  * number of attempts. Delay = baseDelayMs * 2^(attempt-1) + jitter, or Retry-After
  * (seconds or HTTP date, capped at 30s) when the server sends one.
  *
+ * Redirects: never followed (fetch redirect:'manual'). A 3xx is a non-retryable failure.
+ * Following one would either turn the POST into a bodiless GET that still returns 2xx
+ * (alert silently lost but reported delivered) or re-POST the payload to whatever host
+ * the Location header names.
+ *
  * Logging: only the URL host, HTTP status and attempt number. Never the full URL
  * (it may carry secrets in its path/query) and never the payload.
  */
@@ -183,6 +188,7 @@ function createWebhookNotifier({
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body,
+          redirect: 'manual',
           signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         });
         status = res && typeof res.status === 'number' ? res.status : null;
