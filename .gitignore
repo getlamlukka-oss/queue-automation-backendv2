@@ -1,0 +1,15 @@
+node_modules/
+data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+!.env.example
+coverage/
+npm-debug.log*
