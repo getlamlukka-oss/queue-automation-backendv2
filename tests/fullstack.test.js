@@ -170,7 +170,7 @@ describe('Test 1: ID + password auth, session cookie, logout', () => {
       const row = rows.find((r) => Object.values(r).includes(id));
       assert.ok(row, 'user row exists');
       assert.equal(typeof row.password_hash, 'string');
-      assert.match(row.password_hash, /^[0-9a-f]{32}:[0-9a-f]+$/);
+      assert.match(row.password_hash, /^scrypt\$16384\$8\$1\$[0-9a-f]{32}\$[0-9a-f]{128}$/);
       assert.ok(!row.password_hash.includes(password));
       for (const v of Object.values(row)) {
         if (typeof v === 'string') assert.ok(!v.includes(password), 'no column holds plaintext');

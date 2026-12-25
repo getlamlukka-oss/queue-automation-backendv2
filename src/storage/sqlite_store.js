@@ -28,19 +28,42 @@ const ID_RE = /^[A-Za-z0-9_.-]+$/;
 const CONSENT_STATUSES = new Set(['granted', 'revoked', 'pending']);
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-// scrypt cost params (Node defaults made explicit). Async only: scryptSync would block the event loop.
-const SCRYPT_OPTS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+// scrypt cost params for NEW hashes. They are written into every hash string
+// ("scrypt$N$r$p$saltHex$hashHex"), so they can be raised later: old hashes keep
+// verifying with their own params and are upgraded on the next successful login.
+// Async only: scryptSync would block the event loop.
+const SCRYPT_PARAMS = Object.freeze({ N: 16384, r: 8, p: 1 });
+// Bounds for params read back from the DB, so a tampered row cannot make one login
+// allocate gigabytes or burn seconds of threadpool time.
+const SCRYPT_LIMITS = Object.freeze({ minLogN: 14, maxLogN: 17, maxR: 16, maxP: 4 });
+const SCRYPT_MAXMEM = 256 * 1024 * 1024;
+const HASH_PREFIX = 'scrypt';
+const LEGACY_PARAMS = Object.freeze({ N: 16384, r: 8, p: 1 });
 
-function scryptAsync(password, salt) {
+function scryptAsync(password, salt, params = SCRYPT_PARAMS) {
+  const { N, r, p } = params;
   return new Promise((resolve, reject) => {
-    crypto.scrypt(password, salt, SCRYPT_KEYLEN, SCRYPT_OPTS, (err, key) => (err ? reject(err) : resolve(key)));
+    crypto.scrypt(password, salt, SCRYPT_KEYLEN, { N, r, p, maxmem: SCRYPT_MAXMEM }, (err, key) =>
+      err ? reject(err) : resolve(key)
+    );
   });
 }
 
-// Lazily computed dummy hash so verifyUser() on an unknown id still costs one scrypt.
+/** NFC, so one password typed with marks in another order (Thai tone/vowel marks, é vs e+´) still matches. */
+function normalizePassword(password) {
+  return password.normalize('NFC');
+}
+
+// Dummy hash so verifyUser() on an unknown id costs the same one scrypt as a known id.
+// createStore() warms it at startup; otherwise the first unknown-id login would pay two.
 let dummyHashPromise = null;
 function dummyHash() {
-  if (!dummyHashPromise) dummyHashPromise = hashPassword(crypto.randomBytes(18).toString('hex'));
+  if (!dummyHashPromise) {
+    dummyHashPromise = hashPassword(crypto.randomBytes(18).toString('hex'));
+    dummyHashPromise.catch(() => {
+      dummyHashPromise = null;
+    });
+  }
   return dummyHashPromise;
 }
 
@@ -58,27 +81,75 @@ function invalid(message) {
 // Password hashing
 // ---------------------------------------------------------------------------
 
-/** Async. Resolves "saltHex:hashHex" using scrypt with a 16-byte random salt. */
+const HEX_RE = /^[0-9a-f]+$/i;
+const UINT_RE = /^[1-9][0-9]{0,7}$/;
+
+/**
+ * Parses a stored hash into { legacy, params, salt, expected }, or null when malformed or
+ * out of bounds. Formats:
+ *   "scrypt$N$r$p$saltHex$hashHex"  current; password is NFC-normalized before hashing
+ *   "saltHex:hashHex"               legacy; implicit N=16384 r=8 p=1, raw password
+ */
+function parseStoredHash(stored) {
+  if (typeof stored !== 'string' || stored.length > 1024) return null;
+  let legacy = false;
+  let params;
+  let saltHex;
+  let hashHex;
+  if (stored.startsWith(`${HASH_PREFIX}$`)) {
+    const parts = stored.split('$');
+    if (parts.length !== 6) return null;
+    const [, nStr, rStr, pStr] = parts;
+    saltHex = parts[4];
+    hashHex = parts[5];
+    if (!UINT_RE.test(nStr) || !UINT_RE.test(rStr) || !UINT_RE.test(pStr)) return null;
+    params = { N: Number(nStr), r: Number(rStr), p: Number(pStr) };
+  } else {
+    const parts = stored.split(':');
+    if (parts.length !== 2) return null;
+    legacy = true;
+    params = LEGACY_PARAMS;
+    [saltHex, hashHex] = parts;
+  }
+  const { N, r, p } = params;
+  const logN = Math.log2(N);
+  if (!Number.isInteger(logN) || logN < SCRYPT_LIMITS.minLogN || logN > SCRYPT_LIMITS.maxLogN) return null;
+  if (r > SCRYPT_LIMITS.maxR || p > SCRYPT_LIMITS.maxP) return null;
+  if (128 * N * r > SCRYPT_MAXMEM) return null;
+  if (!HEX_RE.test(saltHex) || !HEX_RE.test(hashHex) || saltHex.length % 2 || hashHex.length % 2) return null;
+  const salt = Buffer.from(saltHex, 'hex');
+  const expected = Buffer.from(hashHex, 'hex');
+  if (salt.length < SALT_BYTES || expected.length !== SCRYPT_KEYLEN) return null;
+  return { legacy, params, salt, expected };
+}
+
+/** Async. Resolves "scrypt$N$r$p$saltHex$hashHex" with a fresh 16-byte random salt per call. */
 async function hashPassword(password) {
   if (typeof password !== 'string') throw invalid('password must be a string');
   const salt = crypto.randomBytes(SALT_BYTES);
-  const hash = await scryptAsync(password, salt);
-  return `${salt.toString('hex')}:${hash.toString('hex')}`;
+  const { N, r, p } = SCRYPT_PARAMS;
+  const hash = await scryptAsync(normalizePassword(password), salt, SCRYPT_PARAMS);
+  return `${HASH_PREFIX}$${N}$${r}$${p}$${salt.toString('hex')}$${hash.toString('hex')}`;
 }
 
-/** Async. Timing-safe comparison of password against a "saltHex:hashHex" string. */
+/** Async. Timing-safe comparison of password against a stored hash (current or legacy format). */
 async function verifyPassword(password, stored) {
-  if (typeof password !== 'string' || typeof stored !== 'string') return false;
-  const parts = stored.split(':');
-  if (parts.length !== 2) return false;
-  const [saltHex, hashHex] = parts;
-  if (!/^[0-9a-f]+$/i.test(saltHex) || !/^[0-9a-f]+$/i.test(hashHex)) return false;
-  const salt = Buffer.from(saltHex, 'hex');
-  const expected = Buffer.from(hashHex, 'hex');
-  if (salt.length === 0 || expected.length !== SCRYPT_KEYLEN) return false;
-  const actual = await scryptAsync(password, salt);
-  if (actual.length !== expected.length) return false;
-  return crypto.timingSafeEqual(actual, expected);
+  if (typeof password !== 'string') return false;
+  const parsed = parseStoredHash(stored);
+  if (!parsed) return false;
+  // Legacy hashes were made from the raw string; keep that so existing users still log in.
+  const input = parsed.legacy ? password : normalizePassword(password);
+  const actual = await scryptAsync(input, parsed.salt, parsed.params);
+  if (actual.length !== parsed.expected.length) return false;
+  return crypto.timingSafeEqual(actual, parsed.expected);
+}
+
+/** True when a stored hash is legacy or was made with params other than SCRYPT_PARAMS. */
+function needsRehash(stored) {
+  const parsed = parseStoredHash(stored);
+  if (!parsed || parsed.legacy) return true;
+  const { N, r, p } = parsed.params;
+  return N !== SCRYPT_PARAMS.N || r !== SCRYPT_PARAMS.r || p !== SCRYPT_PARAMS.p;
 }
 
 // ---------------------------------------------------------------------------
@@ -210,12 +281,15 @@ function createStore({ dbPath } = {}) {
   db.exec('PRAGMA foreign_keys = ON');
   migrate(db);
   if (SCHEMA_VERSION !== MIGRATIONS.length) throw new Error('schema version mismatch');
+  dummyHash().catch(() => {}); // warm it so the first unknown-id login is not slower than a known one
 
   const stmt = {
     ping: db.prepare('SELECT 1 AS ok'),
 
     insertUser: db.prepare('INSERT INTO users (id, password_hash, created_at) VALUES (?, ?, ?)'),
     getUserHash: db.prepare('SELECT password_hash FROM users WHERE id = ?'),
+    // Compare-and-swap on the old hash, so a concurrent upgrade never overwrites a newer hash.
+    updateUserHash: db.prepare('UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?'),
 
     insertSession: db.prepare(
       'INSERT INTO sessions (token_hash, owner, expires_at, created_at) VALUES (?, ?, ?, ?)'
@@ -303,7 +377,17 @@ function createStore({ dbPath } = {}) {
       await verifyPassword(typeof password === 'string' ? password : '', await dummyHash()); // timing equalization
       return null;
     }
-    return (await verifyPassword(password, row.password_hash)) ? id : null;
+    if (!(await verifyPassword(password, row.password_hash))) return null;
+    if (needsRehash(row.password_hash)) {
+      // Upgrade legacy/weaker hashes in place. Best effort: a failure must not fail the login.
+      try {
+        const upgraded = await hashPassword(password);
+        if (!closed) stmt.updateUserHash.run(upgraded, id, row.password_hash);
+      } catch {
+        /* keep the old hash; it still verifies */
+      }
+    }
+    return id;
   }
 
   // --- sessions -------------------------------------------------------------
@@ -500,4 +584,4 @@ function createStore({ dbPath } = {}) {
   };
 }
 
-module.exports = { createStore, hashPassword, verifyPassword, POINTER_PREFIX };
+module.exports = { createStore, hashPassword, verifyPassword, needsRehash, POINTER_PREFIX };

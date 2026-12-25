@@ -48,7 +48,7 @@ describe('Risk 1: async scrypt does not block the event loop', () => {
     const p = hashPassword('Correct-Horse-1');
     assert.ok(p instanceof Promise);
     const stored = await p;
-    assert.match(stored, /^[0-9a-f]{32}:[0-9a-f]{128}$/);
+    assert.match(stored, /^scrypt\$16384\$8\$1\$[0-9a-f]{32}\$[0-9a-f]{128}$/);
     assert.equal(await verifyPassword('Correct-Horse-1', stored), true);
     assert.equal(await verifyPassword('wrong-password', stored), false);
   });
