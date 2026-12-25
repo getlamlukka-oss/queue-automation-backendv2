@@ -122,7 +122,10 @@ function createServer(opts = {}) {
   const lim = {
     windowMs: 15 * 60 * 1000,
     loginPerIp: 30, // all attempts from one IP per window (counted before hashing)
-    loginPerId: 10, // attempts against one ID per window from any IP; reset on success
+    loginPerId: 10, // untrusted attempts against one ID per window from any IP; reset on success
+    loginPerIpId: 5, // untrusted attempts per (IP, ID) pair per window
+    loginPerDevice: 10, // attempts per trusted-device cookie per window (exempt from loginPerId)
+    deviceTtlMs: 180 * 24 * 60 * 60 * 1000, // lifetime of the trusted-device cookie
     registerWindowMs: 60 * 60 * 1000,
     registerPerIp: 20,
     hashConcurrency: 2, // concurrent scrypt jobs (libuv threadpool default is 4)
@@ -164,6 +167,8 @@ function createServer(opts = {}) {
   const indexHtmlPath = path.join(ROOT, 'public', 'index.html');
   const loginIpLimiter = createRateLimiter({ windowMs: lim.windowMs, max: lim.loginPerIp });
   const loginIdLimiter = createRateLimiter({ windowMs: lim.windowMs, max: lim.loginPerId });
+  const loginPairLimiter = createRateLimiter({ windowMs: lim.windowMs, max: lim.loginPerIpId });
+  const loginDeviceLimiter = createRateLimiter({ windowMs: lim.windowMs, max: lim.loginPerDevice });
   const registerIpLimiter = createRateLimiter({ windowMs: lim.registerWindowMs, max: lim.registerPerIp });
   const hashSem = createSemaphore({ concurrency: lim.hashConcurrency, maxQueue: lim.hashMaxQueue });
 
@@ -174,6 +179,44 @@ function createServer(opts = {}) {
       if (err && err.code === 'BUSY') throw new HttpError(503, 'server_busy');
       throw err;
     }
+  }
+
+  // Trusted-device cookie (OWASP "device cookies"): issued after a successful login and bound to
+  // that ID by HMAC. Attempts that carry a valid one skip the global per-ID limit and get their own
+  // bucket, so an attacker hammering an ID from anywhere cannot lock its owner out of a known browser.
+  const DEVICE_COOKIE = 'did';
+  const DEVICE_NONCE_RE = /^[A-Za-z0-9_-]{22}$/;
+
+  function deviceMac(id, nonce) {
+    return crypto.createHmac('sha256', secret).update(`device\0${id}\0${nonce}`).digest();
+  }
+
+  function deviceCookieHeader(id) {
+    const nonce = crypto.randomBytes(16).toString('base64url');
+    const value = `${nonce}.${deviceMac(id, nonce).toString('base64url')}`;
+    const parts = [
+      `${DEVICE_COOKIE}=${value}`,
+      'Path=/auth',
+      'HttpOnly',
+      'SameSite=Strict',
+      `Max-Age=${Math.floor(lim.deviceTtlMs / 1000)}`,
+    ];
+    if (isProd) parts.push('Secure');
+    return parts.join('; ');
+  }
+
+  /** Returns the device nonce when the request carries a valid device cookie for this exact id, else null. */
+  function trustedDevice(req, id) {
+    const raw = parseCookies(req.headers.cookie)[DEVICE_COOKIE];
+    if (typeof raw !== 'string' || raw.length > 128) return null;
+    const dot = raw.indexOf('.');
+    if (dot < 0) return null;
+    const nonce = raw.slice(0, dot);
+    if (!DEVICE_NONCE_RE.test(nonce)) return null;
+    const given = Buffer.from(raw.slice(dot + 1), 'base64url');
+    const expected = deviceMac(id, nonce);
+    if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return null;
+    return nonce;
   }
 
   function cookieHeader(value, maxAgeSec) {
@@ -266,15 +309,23 @@ function createServer(opts = {}) {
       // Count BEFORE hashing so parallel requests can't all slip past the check (no TOCTOU window).
       const ip = clientIp(req, trustProxy);
       const idKey = id.trim().toLowerCase().slice(0, 64);
-      if (loginIpLimiter.hit(ip) > lim.loginPerIp || loginIdLimiter.hit(idKey) > lim.loginPerId) {
-        throw new HttpError(429, 'too_many_attempts');
-      }
+      const pairKey = `${ip}|${idKey}`;
+      const device = trustedDevice(req, id);
+      // Trusted device: own bucket only. Untrusted: global per-ID cap AND per-(IP, ID) cap.
+      const overLimit =
+        loginIpLimiter.hit(ip) > lim.loginPerIp ||
+        (device
+          ? loginDeviceLimiter.hit(device) > lim.loginPerDevice
+          : loginIdLimiter.hit(idKey) > lim.loginPerId || loginPairLimiter.hit(pairKey) > lim.loginPerIpId);
+      if (overLimit) throw new HttpError(429, 'too_many_attempts');
       const owner = await hashJob(() => store.verifyUser(id, password));
       if (!owner) throw new HttpError(401, 'invalid_credentials');
       loginIdLimiter.reset(idKey);
+      loginPairLimiter.reset(pairKey);
+      if (device) loginDeviceLimiter.reset(device);
       const token = store.createSession(owner, SESSION_TTL_MS);
       return send(res, 200, { status: 'OK', owner }, {
-        'Set-Cookie': cookieHeader(token, Math.floor(SESSION_TTL_MS / 1000)),
+        'Set-Cookie': [cookieHeader(token, Math.floor(SESSION_TTL_MS / 1000)), deviceCookieHeader(owner)],
       });
     }
 

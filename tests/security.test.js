@@ -65,7 +65,7 @@ describe('Risk 1: async scrypt does not block the event loop', () => {
   });
 
   it('/health answers while many logins are hashing', async () => {
-    const ctx = await startApp({ limits: { loginPerIp: 1000, loginPerId: 1000 } });
+    const ctx = await startApp({ limits: { loginPerIp: 1000, loginPerId: 1000, loginPerIpId: 1000 } });
     try {
       assert.equal((await post(ctx.base, '/auth/register', { id: 'loop_user', password: 'Loop-Pass-123' })).status, 201);
       const logins = Array.from({ length: 12 }, () =>
@@ -84,7 +84,7 @@ describe('Risk 1: async scrypt does not block the event loop', () => {
   });
 
   it('returns 503 + Retry-After when the hash queue is full', async () => {
-    const ctx = await startApp({ limits: { hashConcurrency: 1, hashMaxQueue: 1, loginPerIp: 1000, loginPerId: 1000 } });
+    const ctx = await startApp({ limits: { hashConcurrency: 1, hashMaxQueue: 1, loginPerIp: 1000, loginPerId: 1000, loginPerIpId: 1000 } });
     try {
       const statuses = await Promise.all(
         Array.from({ length: 8 }, (_, i) =>
