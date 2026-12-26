@@ -6,9 +6,11 @@ Tests: `node:test` + `node:assert/strict`. Run: `npm test`.
 
 ## HTTP API (server.js, owned by lead)
 - POST /auth/register {id,password} -> 201 {status:"OK", owner}; 409 duplicate; 400 invalid
-- POST /auth/login {id,password} -> 200 {status:"OK", owner} + Set-Cookie `sid=...; HttpOnly; SameSite=Lax; Path=/` (+ `Secure` when NODE_ENV=production); 401 wrong creds
+- POST /auth/login {id,password} -> 200 {status:"OK", owner} + Set-Cookie `sid=...; HttpOnly; SameSite=Lax; Path=/` (+ `Secure` when NODE_ENV=production) and trusted-device cookie `did=...; HttpOnly; SameSite=Strict; Path=/auth`; 401 wrong creds
+- POST /auth/password {current_password,new_password} (auth required) -> 200 {status:"OK", sessions_revoked} + new `sid` and `did`; every older session of the owner and every older `did` is void. 403 invalid_current_password; 400 invalid_input | password_unchanged; 409 password_changed_concurrently; over `passwordChangePerSession` attempts -> 401 session_revoked (that session is deleted).
 - POST /auth/logout -> 200 {status:"OK"} + cookie cleared (Max-Age=0), session deleted server-side
-- POST /auth/callback: any `access_token` (also refresh_token/id_token) in query string -> 400 BEFORE auth check, raw URL never logged.
+- Any request whose target holds an access/refresh/id token key (query, path or fragment; any case; `_` `-` `.` or no separator; `[]` suffix; %-encoded up to 3 times) -> 400 {error:"token_in_query_string_forbidden"} BEFORE routing and auth; the log line shows `/<redacted>`. Paths that match no route are logged as `/<unmatched>`.
+- POST /auth/callback:
   JSON {access_token, state} (auth required) -> 200 {status:"OK", pointer_id}. Raw token is never persisted: stored as `ref:<hmac-sha256>`.
 - POST /api/inquiries {question} (auth) -> 200 {id, question, suggested_answer, confidence, status}
 - GET /api/chapters/:id (auth) -> 200 {chapter_id, question_count, updated_at, signature, has_text, answers:[{index, answer_id, question, answer_text}]} | 404. Display only.
@@ -41,11 +43,13 @@ app.store; app.quizCache; app.scheduler; app.notifier;
 
 ## src/storage/sqlite_store.js (agent_1)
 ```js
-const { createStore, hashPassword, verifyPassword, POINTER_PREFIX } = require('./src/storage/sqlite_store');
+const { createStore, hashPassword, verifyPassword, needsRehash, POINTER_PREFIX } = require('./src/storage/sqlite_store');
 const store = createStore({ dbPath });     // opens, PRAGMAs, migrates (idempotent)
 store.ping()                                 // -> true or throws
 store.createUser(id, password)               // -> { owner: id }; throws Error with .code 'USER_EXISTS' | 'INVALID_INPUT'
-store.verifyUser(id, password)               // -> owner string | null (timing-safe; runs a dummy hash when user missing)
+store.verifyUser(id, password)               // -> owner string | null (timing-safe; runs a dummy hash when user missing; rewrites a legacy/weaker hash on success)
+store.changePassword(owner, current, next)   // -> { sessionsRevoked } | null; CAS on the verified hash, deletes all owner sessions in the same transaction; .code 'INVALID_INPUT' | 'CONFLICT'
+store.credentialTag(id)                      // -> sha256(password_hash) | null; changes whenever the password changes
 store.createSession(owner, ttlMs)            // -> raw token (32 random bytes hex); DB stores sha256(token) only
 store.getSessionOwner(token)                 // -> owner | null (expired sessions treated as missing and deleted)
 store.deleteSession(token)                   // -> void
@@ -55,6 +59,8 @@ store.listPointers(owner)                    // -> rows (purges this owner's exp
 store.deletePointer(owner, id)               // -> boolean
 store.purgeExpiredPointers(nowMs = Date.now()) // -> number of rows deleted (global sweep by expiry; non-owner-scoped)
 store.purgeExpiredSessions(nowMs = Date.now()) // -> number of rows deleted (global sweep by expiry; non-owner-scoped)
+store.hitLimit(key, windowMs, nowMs)         // -> count in the current fixed window (rate_limits table; not owner data)
+store.resetLimit(key) / store.purgeExpiredLimits(nowMs)
 store.createInquiry(owner, { question, suggestedAnswer, confidence, status }) // -> record
 store.getInquiry(owner, id)                  // -> record | null
 store.listInquiries(owner)                   // -> records
@@ -107,10 +113,12 @@ Single file, inline CSS/JS, no external resources. Section markers for smoke tes
 
 ## Auth hardening (PR #1 follow-up)
 - Password hashing is async `crypto.scrypt` (N=16384, r=8, p=1); `hashPassword`, `verifyPassword`, `store.createUser`, `store.verifyUser` return Promises.
-- scrypt jobs go through a semaphore (`hashConcurrency` 2, `hashMaxQueue` 64) so they can't fill the libuv threadpool; queue full -> 503 + `Retry-After: 1`.
-- Login: counted before hashing, per IP (30 / 15 min, all attempts) and per ID (10 / 15 min from any IP, reset on success) -> 429 + `Retry-After`. Register: 20 / hour per IP.
+- Stored hash format: `scrypt$N$r$p$saltHex$hashHex` (16-byte random salt, 64-byte key, password NFC-normalized). Legacy `saltHex:hashHex` rows still verify and are rewritten on the next successful login. N/r from a row are bounded by scrypt `maxmem` (64 MiB), p <= 4.
+- scrypt jobs go through a semaphore (`hashConcurrency` 2, `hashMaxQueue` 64, `hashMaxPerClient` 4) so they can't fill the libuv threadpool; queue full -> 503 + `Retry-After: 1`; one client over its share -> 429.
+- Login: counted before hashing, per IP (30 / 15 min, all attempts; IPv6 bucketed to /64) and per exact ID (10 / 15 min from any IP, reset on success) -> 429 + `Retry-After`. A valid `did` for that ID uses its own bucket (`loginPerDevice` 10 / 15 min) instead of the per-ID cap. Register: 20 / hour per IP.
+- Counters live in the `rate_limits` table (migration v2), keyed by HMAC(SESSION_SECRET): they survive restarts and raw IPs/IDs never reach disk. Expired rows go in the purge sweep, which also runs once at `listen()` (`app.sweep()` runs it on demand).
 - Client IP: socket address unless `TRUST_PROXY=N` (N trusted hops; client = N-th entry from the right of X-Forwarded-For + socket).
-- `src/security/rate_limiter.js`: `createRateLimiter`, `clientIp`, `normalizeIp`, `createSemaphore`. Limits are tunable via `createServer({ limits, trustProxy })`.
+- `src/security/rate_limiter.js`: `createRateLimiter({ store, name, windowMs, max, keyOf })`, `clientIp`, `normalizeIp`, `createSemaphore`, `ipBucket`. Limits are tunable via `createServer({ limits, trustProxy })`.
 
 ## src/workers/chapter_answer_cache.js
 ```js

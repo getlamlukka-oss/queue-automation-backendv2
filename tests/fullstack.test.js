@@ -170,7 +170,7 @@ describe('Test 1: ID + password auth, session cookie, logout', () => {
       const row = rows.find((r) => Object.values(r).includes(id));
       assert.ok(row, 'user row exists');
       assert.equal(typeof row.password_hash, 'string');
-      assert.match(row.password_hash, /^[0-9a-f]{32}:[0-9a-f]+$/);
+      assert.match(row.password_hash, /^scrypt\$16384\$8\$1\$[0-9a-f]{32}\$[0-9a-f]{128}$/);
       assert.ok(!row.password_hash.includes(password));
       for (const v of Object.values(row)) {
         if (typeof v === 'string') assert.ok(!v.includes(password), 'no column holds plaintext');
@@ -651,5 +651,83 @@ describe('Test 4: trivia cache, scheduler, webhook notifier, HUD', () => {
       assert.equal(body.status, 'healthy');
       assert.equal(body.db, 'connected');
     });
+  });
+});
+
+// ---------------------------------------------------------------- Test 5
+
+describe('Test 5: auth limit bypasses and unread-body handling', () => {
+  it("a case-variant ID has its own counter, so its login can't reset the victim's", async () => {
+    const ctx = await startApp({ limits: { loginPerIp: 100, loginPerId: 2 } });
+    try {
+      assert.equal((await postJson(ctx.base, '/auth/register', { id: 'alice_v', password: 'Victim-Pass-1' })).status, 201);
+      assert.equal((await postJson(ctx.base, '/auth/register', { id: 'ALICE_V', password: 'Attacker-Pass-1' })).status, 201);
+      const codes = [];
+      for (let i = 0; i < 2; i++) codes.push((await postJson(ctx.base, '/auth/login', { id: 'alice_v', password: 'wrong-pass-1' })).status);
+      codes.push((await postJson(ctx.base, '/auth/login', { id: 'ALICE_V', password: 'Attacker-Pass-1' })).status);
+      codes.push((await postJson(ctx.base, '/auth/login', { id: 'alice_v', password: 'wrong-pass-1' })).status);
+      assert.deepEqual(codes, [401, 401, 200, 429]);
+    } finally {
+      await ctx.stop();
+    }
+  });
+
+  it('buckets IPv6 clients by /64 for the per-IP login limit', async () => {
+    const { ipBucket } = req('src/security/rate_limiter');
+    assert.equal(ipBucket('2001:db8:1:2::5'), ipBucket('2001:DB8:1:2:ffff::9'));
+    assert.notEqual(ipBucket('2001:db8:1:2::5'), ipBucket('2001:db8:1:3::5'));
+    assert.equal(ipBucket('203.0.113.7'), '203.0.113.7');
+    const ctx = await startApp({ trustProxy: 1, limits: { loginPerIp: 2, loginPerId: 100 } });
+    try {
+      const codes = [];
+      for (let i = 1; i <= 3; i++) {
+        const r = await fetch(ctx.base + '/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `2001:db8:1:2::${i}` },
+          body: JSON.stringify({ id: `v6_${i}`, password: 'guess-123456' }),
+        });
+        codes.push(r.status);
+      }
+      assert.deepEqual(codes, [401, 401, 429]);
+    } finally {
+      await ctx.stop();
+    }
+  });
+
+  it('always HMACs the callback token, even when it already starts with "ref:"', async () => {
+    const ctx = await startApp();
+    try {
+      const { owner, cookie } = await registerAndLogin(ctx.base, 'ref_user', 'Ref-User-Pass-1');
+      assert.equal((await postJson(ctx.base, '/auth/callback', { access_token: 'ref:RAW-TOKEN' }, cookie)).status, 200);
+      // Previously a long "ref:" value skipped the HMAC and hit the 512-char cap -> 500.
+      assert.equal((await postJson(ctx.base, '/auth/callback', { access_token: 'ref:' + 'x'.repeat(600) }, cookie)).status, 200);
+      const refs = ctx.app.store.listPointers(owner).map((p) => p.ref);
+      assert.equal(refs.length, 2);
+      for (const r of refs) assert.match(r, /^ref:[0-9a-f]{64}$/);
+    } finally {
+      await ctx.stop();
+    }
+  });
+
+  it('closes the connection instead of draining a body it rejected', async () => {
+    const net = require('node:net');
+    const ctx = await startApp();
+    try {
+      const port = new URL(ctx.base).port;
+      const { head, closed } = await new Promise((resolve, reject) => {
+        const s = net.connect(Number(port), '127.0.0.1');
+        let buf = '';
+        s.on('data', (d) => (buf += d));
+        s.on('error', () => {});
+        s.on('close', () => resolve({ head: buf, closed: true }));
+        s.write('POST /api/inquiries HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 10000000\r\n\r\n{"question":');
+        setTimeout(() => { s.destroy(); reject(new Error('server kept the connection open')); }, 3000).unref();
+      });
+      assert.ok(closed);
+      assert.match(head, /^HTTP\/1\.1 401 /);
+      assert.match(head, /\r\nconnection: close\r\n/i);
+    } finally {
+      await ctx.stop();
+    }
   });
 });

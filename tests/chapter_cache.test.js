@@ -104,6 +104,7 @@ describe('HTTP: GET /api/chapters/:id', () => {
   let base;
   let dir;
   let cookie;
+  const logLines = [];
 
   before(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qab-chhttp-'));
@@ -113,7 +114,7 @@ describe('HTTP: GET /api/chapters/:id', () => {
       dbPath: path.join(dir, 'test.db'),
       sessionSecret: 'test-secret-test-secret-test-secret',
       nodeEnv: 'test',
-      logger: { info() {}, warn() {}, error() {}, log() {} },
+      logger: { info: (m) => logLines.push(String(m)), warn() {}, error: (m) => logLines.push(String(m)), log() {} },
       chapterCachePath,
     });
     const { port } = await app.listen(0);
@@ -153,6 +154,16 @@ describe('HTTP: GET /api/chapters/:id', () => {
     for (const p of ['/api/chapters/nope', '/api/chapters/a%2F..', '/api/chapters/%E0%A4%A']) {
       assert.equal((await get(p)).status, 404, p);
     }
+  });
+
+  it('never logs the raw chapter id, only the route shape', async () => {
+    logLines.length = 0;
+    assert.equal((await get('/api/chapters/ch1')).status, 200);
+    assert.equal((await get('/api/chapters/ch1', false)).status, 401);
+    const all = logLines.join('\n');
+    assert.ok(!all.includes('/api/chapters/ch1'), `raw chapter id in logs:\n${all}`);
+    assert.ok(all.includes('GET /api/chapters/:id 200'), all);
+    assert.ok(all.includes('GET /api/chapters/:id 401'), all);
   });
 
   it('only GET is served', async () => {

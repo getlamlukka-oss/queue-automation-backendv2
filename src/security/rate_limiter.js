@@ -1,60 +1,25 @@
 'use strict';
 
-// Fixed-window failure counters + client IP resolution + bounded async semaphore.
-// In-memory and per-process: run one instance, or move counters to a shared store.
+// Fixed-window rate limits (counted in SQLite) + client IP resolution + bounded async semaphore.
 
 const net = require('node:net');
 
 /**
- * createRateLimiter({ windowMs, max, maxKeys, now })
- *  .blocked(key) -> boolean      (true once `max` hits in the current window)
- *  .hit(key)     -> count        (records one hit)
+ * createRateLimiter({ store, name, windowMs, max, keyOf })
+ *  .exceeded(key) -> boolean   counts one hit; true once the window holds more than `max`
  *  .reset(key)
- *  .size
- * Memory is bounded: when maxKeys is reached, expired entries are swept first,
- * then the oldest entries are evicted (Map keeps insertion order). Never a full clear().
+ * Counters live in the store's rate_limits table, so a restart or a second process on the
+ * same file does not reset them. keyOf turns the raw key (IP, user ID) into what is stored,
+ * so raw IPs and IDs never reach disk. Expired rows go in the server's purge sweep.
  */
-function createRateLimiter({ windowMs, max, maxKeys = 50000, now = Date.now } = {}) {
-  if (!(windowMs > 0) || !(max > 0)) throw new Error('rate limiter: windowMs and max must be > 0');
-  const entries = new Map(); // key -> { count, start }
-
-  function live(key) {
-    const e = entries.get(key);
-    if (!e) return null;
-    if (now() - e.start >= windowMs) {
-      entries.delete(key);
-      return null;
-    }
-    return e;
+function createRateLimiter({ store, name, windowMs, max, keyOf = String } = {}) {
+  if (!store || !/^[a-z_]{1,32}$/.test(String(name)) || !(windowMs > 0) || !(max > 0)) {
+    throw new Error('rate limiter: store, name, windowMs > 0 and max > 0 are required');
   }
-
-  function sweep() {
-    const t = now();
-    for (const [k, e] of entries) if (t - e.start >= windowMs) entries.delete(k);
-    while (entries.size >= maxKeys) entries.delete(entries.keys().next().value);
-  }
-
+  const k = (key) => `${name}:${keyOf(String(key))}`;
   return {
-    blocked(key) {
-      const e = live(key);
-      return !!e && e.count >= max;
-    },
-    hit(key) {
-      const e = live(key);
-      if (e) {
-        e.count += 1;
-        return e.count;
-      }
-      if (entries.size >= maxKeys) sweep();
-      entries.set(key, { count: 1, start: now() });
-      return 1;
-    },
-    reset(key) {
-      entries.delete(key);
-    },
-    get size() {
-      return entries.size;
-    },
+    exceeded: (key) => store.hitLimit(k(key), windowMs) > max,
+    reset: (key) => store.resetLimit(k(key)),
   };
 }
 
@@ -87,34 +52,44 @@ function clientIp(req, trustProxy = 0) {
 }
 
 /**
- * createSemaphore({ concurrency, maxQueue })
- *  .run(fn) -> fn's result; rejects Error code 'BUSY' when the queue is full.
+ * createSemaphore({ concurrency, maxQueue, maxPerKey })
+ *  .run(fn, key?) -> fn's result; rejects Error code 'BUSY' when the queue is full, or
+ *  'BUSY_KEY' when `key` already holds maxPerKey running + waiting jobs.
  * Caps concurrent scrypt jobs so they cannot occupy the whole libuv threadpool (fs, dns, zlib share it).
+ * maxPerKey (keyed by client IP) stops one client from filling the queue and 503-ing everyone else.
  */
-function createSemaphore({ concurrency = 2, maxQueue = 64 } = {}) {
+function createSemaphore({ concurrency = 2, maxQueue = 64, maxPerKey = Infinity } = {}) {
   let active = 0;
   const queue = [];
+  const perKey = new Map(); // key -> running + waiting jobs
+  const busy = (code, message) => Object.assign(new Error(message), { code });
   function next() {
     if (active >= concurrency || queue.length === 0) return;
     active += 1;
-    const { fn, resolve, reject } = queue.shift();
+    const { fn, key, resolve, reject } = queue.shift();
     Promise.resolve()
       .then(fn)
       .then(resolve, reject)
       .finally(() => {
         active -= 1;
+        if (key !== undefined) {
+          const n = perKey.get(key) - 1;
+          if (n > 0) perKey.set(key, n);
+          else perKey.delete(key);
+        }
         next();
       });
   }
   return {
-    run(fn) {
-      if (queue.length >= maxQueue) {
-        const err = new Error('server busy');
-        err.code = 'BUSY';
-        return Promise.reject(err);
+    run(fn, key) {
+      if (queue.length >= maxQueue) return Promise.reject(busy('BUSY', 'server busy'));
+      if (key !== undefined) {
+        const n = perKey.get(key) || 0;
+        if (n >= maxPerKey) return Promise.reject(busy('BUSY_KEY', 'too many jobs for this client'));
+        perKey.set(key, n + 1);
       }
       return new Promise((resolve, reject) => {
-        queue.push({ fn, resolve, reject });
+        queue.push({ fn, key, resolve, reject });
         next();
       });
     },
@@ -127,4 +102,14 @@ function createSemaphore({ concurrency = 2, maxQueue = 64 } = {}) {
   };
 }
 
-module.exports = { createRateLimiter, clientIp, normalizeIp, createSemaphore };
+/** Rate-limit key for an IP: IPv4 as-is, IPv6 bucketed to its /64 (one subscriber usually owns the whole /64). */
+function ipBucket(ip) {
+  if (!net.isIPv6(ip)) return ip;
+  const [head, tail = ''] = ip.split('::');
+  const h = head ? head.split(':') : [];
+  const t = tail ? tail.split(':') : [];
+  const full = [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t];
+  return full.slice(0, 4).map((x) => x.toLowerCase().padStart(4, '0')).join(':') + '::/64';
+}
+
+module.exports = { createRateLimiter, clientIp, normalizeIp, createSemaphore, ipBucket };
