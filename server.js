@@ -13,7 +13,8 @@ const { createQuizCache } = require('./src/workers/quiz_answer_cache');
 const { createScheduler, loadWindows } = require('./src/queue/time_window_scheduler');
 const { createFiredLedger } = require('./src/queue/fired_ledger');
 const { createWebhookNotifier } = require('./src/workers/webhook_notifier');
-const { createRateLimiter, clientIp, createSemaphore } = require('./src/security/rate_limiter');
+const { clientIp, createSemaphore } = require('./src/security/rate_limiter');
+const { createLimitStore } = require('./src/storage/limit_store');
 
 const ROOT = __dirname;
 const COOKIE_NAME = 'sid';
@@ -129,6 +130,8 @@ function createServer(opts = {}) {
     registerPerIp: 20,
     hashConcurrency: 2, // concurrent scrypt jobs (libuv threadpool default is 4)
     hashMaxQueue: 64, // waiting scrypt jobs before 503
+    hashMaxPerClient: 4, // running + waiting scrypt jobs per client IP before 429 (one client can't fill the queue)
+    limiterMaxKeys: 200000, // rate-limit rows kept in SQLite (expired rows are swept first)
     ...limits,
   };
 
@@ -186,16 +189,32 @@ function createServer(opts = {}) {
   }
 
   const indexHtmlPath = path.join(ROOT, 'public', 'index.html');
-  const loginIpLimiter = createRateLimiter({ windowMs: lim.windowMs, max: lim.loginPerIp });
-  const loginIdLimiter = createRateLimiter({ windowMs: lim.windowMs, max: lim.loginPerId });
-  const registerIpLimiter = createRateLimiter({ windowMs: lim.registerWindowMs, max: lim.registerPerIp });
-  const hashSem = createSemaphore({ concurrency: lim.hashConcurrency, maxQueue: lim.hashMaxQueue });
+  // Counters live in SQLite: a restart (or a second replica on the same file) keeps them.
+  const limitStore = createLimitStore({
+    dbPath,
+    keySecret: secret,
+    maxKeys: lim.limiterMaxKeys,
+    ...(now ? { now: () => Number(now()) } : {}),
+  });
+  const loginIpLimiter = limitStore.limiter({ name: 'login_ip', windowMs: lim.windowMs, max: lim.loginPerIp });
+  const loginIdLimiter = limitStore.limiter({ name: 'login_id', windowMs: lim.windowMs, max: lim.loginPerId });
+  const registerIpLimiter = limitStore.limiter({
+    name: 'register_ip',
+    windowMs: lim.registerWindowMs,
+    max: lim.registerPerIp,
+  });
+  const hashSem = createSemaphore({
+    concurrency: lim.hashConcurrency,
+    maxQueue: lim.hashMaxQueue,
+    maxPerKey: lim.hashMaxPerClient,
+  });
 
-  async function hashJob(fn) {
+  async function hashJob(fn, clientKey) {
     try {
-      return await hashSem.run(fn);
+      return await hashSem.run(fn, clientKey);
     } catch (err) {
       if (err && err.code === 'BUSY') throw new HttpError(503, 'server_busy');
+      if (err && err.code === 'BUSY_KEY') throw new HttpError(429, 'too_many_attempts');
       throw err;
     }
   }
@@ -271,11 +290,12 @@ function createServer(opts = {}) {
 
     if (method === 'POST' && p === '/auth/register') {
       const { id, password } = await readJsonBody(req);
-      if (registerIpLimiter.hit(clientIp(req, trustProxy)) > lim.registerPerIp) {
+      const ip = clientIp(req, trustProxy);
+      if (registerIpLimiter.hit(ip) > lim.registerPerIp) {
         throw new HttpError(429, 'too_many_attempts');
       }
       try {
-        const { owner } = await hashJob(() => store.createUser(id, password));
+        const { owner } = await hashJob(() => store.createUser(id, password), ip);
         return send(res, 201, { status: 'OK', owner });
       } catch (err) {
         if (err && err.code === 'USER_EXISTS') throw new HttpError(409, 'user_exists');
@@ -293,7 +313,7 @@ function createServer(opts = {}) {
       if (loginIpLimiter.hit(ip) > lim.loginPerIp || loginIdLimiter.hit(idKey) > lim.loginPerId) {
         throw new HttpError(429, 'too_many_attempts');
       }
-      const owner = await hashJob(() => store.verifyUser(id, password));
+      const owner = await hashJob(() => store.verifyUser(id, password), ip);
       if (!owner) throw new HttpError(401, 'invalid_credentials');
       loginIdLimiter.reset(idKey);
       const token = store.createSession(owner, SESSION_TTL_MS);
@@ -451,6 +471,11 @@ function createServer(opts = {}) {
           } catch (e) {
             log.warn(`[purge] fired ledger prune failed ${e && e.code ? e.code : ''}`);
           }
+          try {
+            limitStore.prune(now ? Number(now()) : Date.now());
+          } catch (e) {
+            log.warn(`[purge] rate limits failed ${e && e.code ? e.code : ''}`);
+          }
         }, purgeIntervalMs);
         purgeTimer.unref();
         resolve({ port: server.address().port });
@@ -476,10 +501,11 @@ function createServer(opts = {}) {
     // Give in-flight webhooks a short chance to settle so failures can release their claim.
     await Promise.race([flushAlerts(), new Promise((r) => setTimeout(r, 2000).unref())]);
     firedLedger.close();
+    limitStore.close(); // before store.close(): an open connection can block its WAL truncate
     store.close();
   }
 
-  return { server, listen, close, store, quizCache, scheduler, notifier, flushAlerts };
+  return { server, listen, close, store, limitStore, quizCache, scheduler, notifier, flushAlerts };
 }
 
 module.exports = { createServer };

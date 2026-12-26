@@ -1,7 +1,8 @@
 'use strict';
 
 // Fixed-window failure counters + client IP resolution + bounded async semaphore.
-// In-memory and per-process: run one instance, or move counters to a shared store.
+// createRateLimiter is in-memory and per-process (unit tests, single-process tools).
+// The server uses the SQLite-backed limiter in src/storage/limit_store.js, which survives restarts.
 
 const net = require('node:net');
 
@@ -87,34 +88,54 @@ function clientIp(req, trustProxy = 0) {
 }
 
 /**
- * createSemaphore({ concurrency, maxQueue })
- *  .run(fn) -> fn's result; rejects Error code 'BUSY' when the queue is full.
+ * createSemaphore({ concurrency, maxQueue, maxPerKey })
+ *  .run(fn, key?) -> fn's result; rejects Error code 'BUSY' when the queue is full,
+ *  or code 'BUSY_KEY' when `key` already holds maxPerKey running + waiting jobs.
  * Caps concurrent scrypt jobs so they cannot occupy the whole libuv threadpool (fs, dns, zlib share it).
+ * maxPerKey (keyed by client IP bucket) stops one client from filling the shared queue and
+ * turning every other user's login into 503.
  */
-function createSemaphore({ concurrency = 2, maxQueue = 64 } = {}) {
+function createSemaphore({ concurrency = 2, maxQueue = 64, maxPerKey = Infinity } = {}) {
   let active = 0;
   const queue = [];
+  const perKey = new Map(); // key -> running + waiting jobs
+  function release(key) {
+    if (key === undefined) return;
+    const n = (perKey.get(key) || 1) - 1;
+    if (n <= 0) perKey.delete(key);
+    else perKey.set(key, n);
+  }
   function next() {
     if (active >= concurrency || queue.length === 0) return;
     active += 1;
-    const { fn, resolve, reject } = queue.shift();
+    const { fn, key, resolve, reject } = queue.shift();
     Promise.resolve()
       .then(fn)
       .then(resolve, reject)
       .finally(() => {
         active -= 1;
+        release(key);
         next();
       });
   }
   return {
-    run(fn) {
+    run(fn, key) {
       if (queue.length >= maxQueue) {
         const err = new Error('server busy');
         err.code = 'BUSY';
         return Promise.reject(err);
       }
+      if (key !== undefined) {
+        const n = perKey.get(key) || 0;
+        if (n >= maxPerKey) {
+          const err = new Error('too many concurrent jobs for this client');
+          err.code = 'BUSY_KEY';
+          return Promise.reject(err);
+        }
+        perKey.set(key, n + 1);
+      }
       return new Promise((resolve, reject) => {
-        queue.push({ fn, resolve, reject });
+        queue.push({ fn, key, resolve, reject });
         next();
       });
     },
@@ -123,6 +144,9 @@ function createSemaphore({ concurrency = 2, maxQueue = 64 } = {}) {
     },
     get pending() {
       return queue.length;
+    },
+    get keys() {
+      return perKey.size;
     },
   };
 }

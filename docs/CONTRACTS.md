@@ -28,7 +28,7 @@ const app = createServer({
   quizCachePath,          // default json/quiz_cache.json
   windows,                // optional array, default json/event_windows.json
   schedulerIntervalMs,    // default 30000
-  purgeIntervalMs,        // default 600000; sweeps expired pointers + sessions
+  purgeIntervalMs,        // default 600000; sweeps expired pointers + sessions + rate-limit rows
   webhookUrl,             // optional
   logger,                 // {info,warn,error}; default console
   now,                    // optional () => ms, injected into scheduler
@@ -110,3 +110,4 @@ Single file, inline CSS/JS, no external resources. Section markers for smoke tes
 - Login: counted before hashing, per IP (30 / 15 min, all attempts) and per ID (10 / 15 min from any IP, reset on success) -> 429 + `Retry-After`. Register: 20 / hour per IP.
 - Client IP: socket address unless `TRUST_PROXY=N` (N trusted hops; client = N-th entry from the right of X-Forwarded-For + socket).
 - `src/security/rate_limiter.js`: `createRateLimiter`, `clientIp`, `normalizeIp`, `createSemaphore`. Limits are tunable via `createServer({ limits, trustProxy })`.
+- `src/storage/limit_store.js`: `createLimitStore({ dbPath, keySecret, maxKeys })` -> `.limiter({ name, windowMs, max })` (same API as `createRateLimiter`), `.prune(nowMs)`, `.close()`. The server's login/register counters live in the `rate_limits` table (HMAC-hashed keys, no owner data), so they survive restarts and are shared by replicas on the same file. `createSemaphore({ maxPerKey })` caps scrypt jobs per client IP (`limits.hashMaxPerClient`, default 4 -> 429).
