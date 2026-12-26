@@ -10,6 +10,7 @@ const crypto = require('node:crypto');
 
 const { createStore } = require('./src/storage/sqlite_store');
 const { createQuizCache } = require('./src/workers/quiz_answer_cache');
+const { createChapterCache } = require('./src/workers/chapter_answer_cache');
 const { createScheduler, loadWindows } = require('./src/queue/time_window_scheduler');
 const { createFiredLedger } = require('./src/queue/fired_ledger');
 const { createWebhookNotifier } = require('./src/workers/webhook_notifier');
@@ -125,6 +126,7 @@ function createServer(opts = {}) {
     sessionSecret,
     nodeEnv = process.env.NODE_ENV || 'development',
     quizCachePath = path.join(ROOT, 'json', 'quiz_cache.json'),
+    chapterCachePath = path.join(ROOT, 'json', 'chapter_cache.json'),
     windows,
     windowsPath = path.join(ROOT, 'json', 'event_windows.json'),
     schedulerIntervalMs = 30000,
@@ -170,6 +172,8 @@ function createServer(opts = {}) {
 
   const store = createStore({ dbPath });
   const quizCache = createQuizCache({ filePath: quizCachePath });
+  // Read-only: loaded once, never written, never sent anywhere. Missing file = empty.
+  const chapterCache = createChapterCache({ filePath: chapterCachePath });
   const notifier = createWebhookNotifier({
     url: webhookUrl,
     logger: log,
@@ -466,6 +470,21 @@ function createServer(opts = {}) {
       return send(res, 200, rec);
     }
 
+    // Display-only view of cached chapter answers; the player answers in the game by hand.
+    const cm = /^\/api\/chapters\/([^/]{1,64})$/.exec(p);
+    if (method === 'GET' && cm) {
+      requireAuth(req);
+      let id;
+      try {
+        id = decodeURIComponent(cm[1]);
+      } catch {
+        throw new HttpError(404, 'not_found');
+      }
+      const entry = chapterCache.get(id);
+      if (!entry) throw new HttpError(404, 'not_found');
+      return send(res, 200, entry);
+    }
+
     if (method === 'GET' && p === '/api/alerts') {
       const owner = requireAuth(req);
       const sys = scheduler.getAlerts().map((a) => ({
@@ -588,7 +607,7 @@ function createServer(opts = {}) {
     store.close();
   }
 
-  return { server, listen, close, sweep, store, quizCache, scheduler, notifier, flushAlerts };
+  return { server, listen, close, sweep, store, quizCache, chapterCache, scheduler, notifier, flushAlerts };
 }
 
 module.exports = { createServer };

@@ -13,6 +13,7 @@ Tests: `node:test` + `node:assert/strict`. Run: `npm test`.
 - POST /auth/callback:
   JSON {access_token, state} (auth required) -> 200 {status:"OK", pointer_id}. Raw token is never persisted: stored as `ref:<hmac-sha256>`.
 - POST /api/inquiries {question} (auth) -> 200 {id, question, suggested_answer, confidence, status}
+- GET /api/chapters/:id (auth) -> 200 {chapter_id, question_count, updated_at, signature, has_text, answers:[{index, answer_id, question, answer_text}]} | 404. Display only.
 - GET /api/inquiries/:id (auth) -> 200 record scoped by owner, 404 for other owners
 - GET /api/alerts (auth) -> 200 {alerts:[{id,title,window_status,expires_at}]}
 - GET /health -> 200 {status:"healthy", db:"connected"} (503 if db ping fails)
@@ -118,3 +119,13 @@ Single file, inline CSS/JS, no external resources. Section markers for smoke tes
 - Counters live in the `rate_limits` table (migration v2), keyed by HMAC(SESSION_SECRET): they survive restarts and raw IPs/IDs never reach disk. Expired rows go in the purge sweep, which also runs once at `listen()` (`app.sweep()` runs it on demand).
 - Client IP: socket address unless `TRUST_PROXY=N` (N trusted hops; client = N-th entry from the right of X-Forwarded-For + socket).
 - `src/security/rate_limiter.js`: `createRateLimiter({ store, name, windowMs, max, keyOf })`, `clientIp`, `normalizeIp`, `createSemaphore`, `ipBucket`. Limits are tunable via `createServer({ limits, trustProxy })`.
+
+## src/workers/chapter_answer_cache.js
+```js
+const { createChapterCache, computeQuizSignature } = require('./src/workers/chapter_answer_cache');
+const cache = createChapterCache({ filePath, data }); // loads once, read-only; missing file = empty, malformed = throw
+cache.get(chapterId)          // -> null | { chapter_id, question_count, updated_at, signature, has_text, answers }
+cache.verify(chapterId, quiz) // -> { cached, signature_match, choices_match }
+```
+`json/chapter_cache.json` (optional): `{ "version": 1, "chapters": { "<id>": { "signature", "answers": ["<choice id>"], "updated_at", "questions"?: [{ "question", "choices": [{ "id", "text" }] }] } } }`.
+Display only: no write path and no call to any game service. Submitting answers stays a manual step in the game.

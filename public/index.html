@@ -391,6 +391,19 @@
       <p class="a" id="answerText">—</p>
       <div class="row" id="answerMeta"></div>
     </div>
+
+    <form id="chapterForm" autocomplete="off" method="get" action="#" style="margin-top:14px">
+      <label for="chapterInput" class="small muted">ดูคำตอบที่บันทึกไว้ตาม chapter (แสดงให้ดูอย่างเดียว กดตอบในเกมเอง)</label>
+      <div class="search-row" style="margin-top:6px">
+        <input class="input" type="text" id="chapterInput" name="chapter" maxlength="64" pattern="[A-Za-z0-9_-]{1,64}" placeholder="เข้าสู่ระบบก่อนเพื่อดู" disabled>
+        <button type="submit" class="btn btn-ghost" id="chapterSubmit" disabled>ดู</button>
+      </div>
+    </form>
+    <div class="answer" id="chapterBox" aria-live="polite" style="margin-top:8px">
+      <p class="q" id="chapterTitle">ยังไม่ได้เลือก chapter</p>
+      <ol class="small" id="chapterList" style="margin:6px 0 0;padding-left:20px"></ol>
+      <p class="muted small" id="chapterMeta" style="margin:6px 0 0"></p>
+    </div>
   </section>
 
   <!-- Component 4b: Manual reward claim checklist -->
@@ -690,6 +703,7 @@
   // The search box stays disabled until a session is confirmed, so no
   // /api/inquiries request goes out without auth (server answers 401).
   function setTriviaEnabled(on) {
+    setChapterEnabled(on);
     triviaInput.disabled = !on;
     triviaSubmit.disabled = !on;
     triviaInput.placeholder = on ? 'พิมพ์คำถาม (อย่างน้อย 3 ตัวอักษร)' : 'เข้าสู่ระบบก่อนเพื่อค้นหา';
@@ -700,6 +714,56 @@
       lastAsked = '';
     }
   }
+
+  // ---------- Chapter answers (display only) ----------
+  var chapterForm = $('chapterForm');
+  var chapterInput = $('chapterInput');
+  var chapterSubmit = $('chapterSubmit');
+  var chapterTitle = $('chapterTitle');
+  var chapterList = $('chapterList');
+  var chapterMeta = $('chapterMeta');
+
+  function setChapterEnabled(on) {
+    chapterInput.disabled = !on;
+    chapterSubmit.disabled = !on;
+    chapterInput.placeholder = on ? 'รหัส chapter' : 'เข้าสู่ระบบก่อนเพื่อดู';
+    if (!on) renderChapterMessage('ยังไม่ได้เลือก chapter');
+  }
+
+  function renderChapterMessage(msg) {
+    chapterTitle.textContent = msg;
+    clearChildren(chapterList);
+    chapterMeta.textContent = '';
+  }
+
+  function renderChapter(c) {
+    chapterTitle.textContent = 'Chapter ' + String(c.chapter_id) + ' • ' + Number(c.question_count) + ' ข้อ';
+    clearChildren(chapterList);
+    (Array.isArray(c.answers) ? c.answers : []).forEach(function (a) {
+      var text = a.answer_text ? String(a.answer_text) + ' (' + String(a.answer_id) + ')' : 'ตัวเลือก ' + String(a.answer_id);
+      var li = el('li', null, a.question ? String(a.question) + ': ' + text : text);
+      chapterList.appendChild(li);
+    });
+    var meta = c.updated_at ? 'บันทึกเมื่อ ' + String(c.updated_at) : 'ไม่ทราบเวลาบันทึก';
+    if (!c.has_text) meta += ' • cache มีแค่รหัสตัวเลือก ไม่มีข้อความ';
+    chapterMeta.textContent = meta;
+  }
+
+  chapterForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (!state.loggedIn) { renderChapterMessage('กรุณาเข้าสู่ระบบก่อน'); return; }
+    var id = chapterInput.value.trim();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) { renderChapterMessage('รหัส chapter ไม่ถูกต้อง'); return; }
+    chapterSubmit.disabled = true;
+    apiJson('GET', '/api/chapters/' + encodeURIComponent(id)).then(function (r) {
+      if (r.status === 200 && r.data) renderChapter(r.data);
+      else if (r.status === 404) renderChapterMessage('ยังไม่มีคำตอบของ chapter นี้ใน cache');
+      else if (r.status === 401) { renderChapterMessage('กรุณาเข้าสู่ระบบ'); if (state.loggedIn) setLoggedIn(false); }
+      else renderChapterMessage('เกิดข้อผิดพลาด (' + r.status + ')');
+    }).catch(function () {
+      renderChapterMessage('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้');
+    }).then(function () { chapterSubmit.disabled = !state.loggedIn; });
+  });
 
   function confidenceClass(c) {
     if (c >= 0.8) return 'badge badge-high';
