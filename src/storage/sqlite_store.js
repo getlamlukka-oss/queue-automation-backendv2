@@ -227,12 +227,15 @@ function createStore({ dbPath } = {}) {
 
     insertUser: db.prepare('INSERT INTO users (id, password_hash, created_at) VALUES (?, ?, ?)'),
     getUserHash: db.prepare('SELECT password_hash FROM users WHERE id = ?'),
+    // Compare-and-swap on the old hash, so a concurrent upgrade never overwrites a newer hash.
+    updateUserHash: db.prepare('UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?'),
 
     insertSession: db.prepare(
       'INSERT INTO sessions (token_hash, owner, expires_at, created_at) VALUES (?, ?, ?, ?)'
     ),
     getSession: db.prepare('SELECT owner, expires_at FROM sessions WHERE token_hash = ?'),
     deleteSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
+    deleteOwnerSessions: db.prepare('DELETE FROM sessions WHERE owner = ?'),
     // Global sweep by expiry only. No table references sessions, so one DELETE is atomic and complete.
     purgeAllSessions: db.prepare('DELETE FROM sessions WHERE expires_at <= ?'),
 
@@ -317,6 +320,39 @@ function createStore({ dbPath } = {}) {
       return null;
     }
     return (await verifyPassword(password, row.password_hash)) ? id : null;
+  }
+
+  /**
+   * Async. Verifies currentPassword, then stores a fresh hash of newPassword (same hashPassword as
+   * createUser, so it follows whatever hash format this module writes) and deletes every session of
+   * the owner in the same transaction. Resolves { sessionsRevoked } on success, null if the current
+   * password is wrong (or the user is gone). Throws INVALID_INPUT for a bad new password and
+   * CONFLICT if the hash changed while this call was hashing.
+   */
+  async function changePassword(owner, currentPassword, newPassword) {
+    ensureOpen();
+    requireOwner(owner);
+    validatePassword(newPassword);
+    const row = stmt.getUserHash.get(owner);
+    if (!row) {
+      await verifyPassword(typeof currentPassword === 'string' ? currentPassword : '', await dummyHash());
+      return null;
+    }
+    if (!(await verifyPassword(currentPassword, row.password_hash))) return null;
+    const hash = await hashPassword(newPassword);
+    ensureOpen(); // store may have closed while hashing
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (Number(stmt.updateUserHash.run(hash, owner, row.password_hash).changes) !== 1) {
+        throw codedError('CONFLICT', 'password changed concurrently');
+      }
+      const revoked = Number(stmt.deleteOwnerSessions.run(owner).changes);
+      db.exec('COMMIT');
+      return { sessionsRevoked: revoked };
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   // --- sessions -------------------------------------------------------------
@@ -515,6 +551,7 @@ function createStore({ dbPath } = {}) {
     ping,
     createUser,
     verifyUser,
+    changePassword,
     createSession,
     getSessionOwner,
     deleteSession,

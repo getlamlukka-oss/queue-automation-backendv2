@@ -7,6 +7,7 @@ Tests: `node:test` + `node:assert/strict`. Run: `npm test`.
 ## HTTP API (server.js, owned by lead)
 - POST /auth/register {id,password} -> 201 {status:"OK", owner}; 409 duplicate; 400 invalid
 - POST /auth/login {id,password} -> 200 {status:"OK", owner} + Set-Cookie `sid=...; HttpOnly; SameSite=Lax; Path=/` (+ `Secure` when NODE_ENV=production); 401 wrong creds
+- POST /auth/password {current_password,new_password} (needs `sid`) -> 200 {status:"OK", sessions_revoked} + new Set-Cookie `sid` (every old session of the owner, this one included, is deleted with the hash change); 400 invalid_input | password_unchanged; 401 no session; 403 invalid_current_password (session kept); 429 shares the /auth/login per-IP + per-ID counters; 409 conflict if changed concurrently
 - POST /auth/logout -> 200 {status:"OK"} + cookie cleared (Max-Age=0), session deleted server-side
 - POST /auth/callback: any `access_token` (also refresh_token/id_token) in query string -> 400 BEFORE auth check, raw URL never logged.
   JSON {access_token, state} (auth required) -> 200 {status:"OK", pointer_id}. Raw token is never persisted: stored as `ref:<hmac-sha256>`.
@@ -45,6 +46,7 @@ const store = createStore({ dbPath });     // opens, PRAGMAs, migrates (idempote
 store.ping()                                 // -> true or throws
 store.createUser(id, password)               // -> { owner: id }; throws Error with .code 'USER_EXISTS' | 'INVALID_INPUT'
 store.verifyUser(id, password)               // -> owner string | null (timing-safe; runs a dummy hash when user missing)
+store.changePassword(owner, current, next)   // -> Promise<{ sessionsRevoked } | null>; CAS hash update + DELETE all owner sessions in one transaction; throws 'INVALID_INPUT' | 'CONFLICT'
 store.createSession(owner, ttlMs)            // -> raw token (32 random bytes hex); DB stores sha256(token) only
 store.getSessionOwner(token)                 // -> owner | null (expired sessions treated as missing and deleted)
 store.deleteSession(token)                   // -> void

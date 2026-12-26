@@ -322,6 +322,39 @@ function createServer(opts = {}) {
       });
     }
 
+    if (method === 'POST' && p === '/auth/password') {
+      const owner = requireAuth(req);
+      const { current_password: currentPassword, new_password: newPassword } = await readJsonBody(req);
+      if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
+        throw new HttpError(400, 'invalid_input');
+      }
+      // Same limits as /auth/login, counted BEFORE hashing: a stolen session can't use this
+      // endpoint to brute-force the current password faster than the login form allows.
+      const ip = clientIp(req, trustProxy);
+      const idKey = owner.trim().toLowerCase().slice(0, 64);
+      if (loginIpLimiter.hit(ip) > lim.loginPerIp || loginIdLimiter.hit(idKey) > lim.loginPerId) {
+        throw new HttpError(429, 'too_many_attempts');
+      }
+      if (newPassword === currentPassword) throw new HttpError(400, 'password_unchanged');
+      let result;
+      try {
+        result = await hashJob(() => store.changePassword(owner, currentPassword, newPassword), ip);
+      } catch (err) {
+        if (err && err.code === 'INVALID_INPUT') throw new HttpError(400, 'invalid_input');
+        if (err && err.code === 'CONFLICT') throw new HttpError(409, 'conflict');
+        throw err;
+      }
+      // 403, not 401: the session is still valid, only the current password was wrong.
+      if (!result) throw new HttpError(403, 'invalid_current_password');
+      loginIdLimiter.reset(idKey);
+      // Every session of this owner (this one included) was deleted with the hash change.
+      // Issue a fresh token so this browser stays signed in and the old token is dead.
+      const token = store.createSession(owner, SESSION_TTL_MS);
+      return send(res, 200, { status: 'OK', sessions_revoked: result.sessionsRevoked }, {
+        'Set-Cookie': cookieHeader(token, Math.floor(SESSION_TTL_MS / 1000)),
+      });
+    }
+
     if (method === 'POST' && p === '/auth/logout') {
       req.resume();
       const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
