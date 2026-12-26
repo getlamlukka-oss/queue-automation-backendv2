@@ -1,0 +1,39 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22.x matches the Dockerfile (node:sqlite needs >= 22.13); 24.x is the next LTS.
+        node: ['22.x', '24.x']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: npm test
+        run: npm test
+      - name: No stray SQLite files left in the tree
+        run: |
+          stray="$(git status --porcelain --ignored | grep -E '\.(db|sqlite)(-wal|-shm|-journal)?$' || true)"
+          if [ -n "$stray" ]; then
+            echo "Tests left SQLite files in the working tree:"
+            echo "$stray"
+            exit 1
+          fi

@@ -10,8 +10,9 @@
  * - Idempotent migrations tracked with PRAGMA user_version.
  * - Strict owner isolation: every read/update/delete on owner data binds
  *   `owner = ?`. The only non-owner-scoped statements are the global
- *   purgeExpiredPointers() / purgeExpiredSessions() sweeps (delete by expiry
- *   only, never read or return rows) and session lookup/delete by token hash.
+ *   purgeExpiredPointers() / purgeExpiredSessions() / purgeExpiredLimits() sweeps
+ *   (delete by expiry only, never read or return rows) and session lookup/delete
+ *   by token hash. rate_limits is not owner data: it holds hashed keys and counts.
  * - All SQL uses prepared statements with bound parameters only.
  */
 
@@ -22,7 +23,7 @@ const { DatabaseSync } = require('node:sqlite');
 
 const POINTER_PREFIX = 'ref:';
 const MAX_POINTER_LENGTH = 512;
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 const SCRYPT_KEYLEN = 64;
 const SALT_BYTES = 16;
@@ -33,19 +34,36 @@ const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 // Upper bound on the -wal file left on disk after a checkpoint resets it.
 const JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024;
 
-// scrypt cost params (Node defaults made explicit). Async only: scryptSync would block the event loop.
-const SCRYPT_OPTS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+// scrypt cost params for NEW hashes. They are written into each hash, so they can be raised later:
+// old hashes keep verifying with their own params and are rewritten on the next successful login.
+// Async only: scryptSync would block the event loop.
+const SCRYPT_PARAMS = Object.freeze({ N: 16384, r: 8, p: 1 });
+// Pre-format "saltHex:hashHex" rows were always made with these. Fixed, so raising SCRYPT_PARAMS can't break them.
+const LEGACY_PARAMS = Object.freeze({ N: 16384, r: 8, p: 1 });
+// Threat: a tampered row with huge N/r/p turning one login into GBs of RAM or seconds of threadpool.
+// Node itself refuses any N/r needing more than maxmem (verifyPassword then returns false); p is capped.
+const SCRYPT_MAXMEM = 64 * 1024 * 1024;
+const MAX_SCRYPT_P = 4;
+const HASH_RE = /^scrypt\$(\d{1,7})\$(\d{1,2})\$(\d)\$((?:[0-9a-f]{2}){16,64})\$([0-9a-f]{128})$/;
+const LEGACY_HASH_RE = /^((?:[0-9a-f]{2}){1,64}):([0-9a-f]{128})$/i;
 
-function scryptAsync(password, salt) {
+function scryptAsync(password, salt, { N, r, p }) {
   return new Promise((resolve, reject) => {
-    crypto.scrypt(password, salt, SCRYPT_KEYLEN, SCRYPT_OPTS, (err, key) => (err ? reject(err) : resolve(key)));
+    crypto.scrypt(password, salt, SCRYPT_KEYLEN, { N, r, p, maxmem: SCRYPT_MAXMEM }, (err, key) =>
+      err ? reject(err) : resolve(key)
+    );
   });
 }
 
-// Lazily computed dummy hash so verifyUser() on an unknown id still costs one scrypt.
+// Dummy hash so verifyUser() on an unknown id still costs one scrypt. Warmed by createStore().
 let dummyHashPromise = null;
 function dummyHash() {
-  if (!dummyHashPromise) dummyHashPromise = hashPassword(crypto.randomBytes(18).toString('hex'));
+  if (!dummyHashPromise) {
+    dummyHashPromise = hashPassword(crypto.randomBytes(18).toString('hex'));
+    dummyHashPromise.catch(() => {
+      dummyHashPromise = null;
+    });
+  }
   return dummyHashPromise;
 }
 
@@ -63,27 +81,52 @@ function invalid(message) {
 // Password hashing
 // ---------------------------------------------------------------------------
 
-/** Async. Resolves "saltHex:hashHex" using scrypt with a 16-byte random salt. */
+/**
+ * Parses "scrypt$N$r$p$saltHex$hashHex" (password NFC-normalized) or legacy "saltHex:hashHex"
+ * (raw password, LEGACY_PARAMS) into { legacy, params, salt, expected }, or null.
+ */
+function parseStoredHash(stored) {
+  if (typeof stored !== 'string') return null;
+  let m = HASH_RE.exec(stored);
+  if (m) {
+    const [N, r, p] = [m[1], m[2], m[3]].map(Number);
+    if (r < 1 || p < 1 || p > MAX_SCRYPT_P) return null;
+    return { legacy: false, params: { N, r, p }, salt: Buffer.from(m[4], 'hex'), expected: Buffer.from(m[5], 'hex') };
+  }
+  m = LEGACY_HASH_RE.exec(stored);
+  if (m) return { legacy: true, params: LEGACY_PARAMS, salt: Buffer.from(m[1], 'hex'), expected: Buffer.from(m[2], 'hex') };
+  return null;
+}
+
+/** Async. Resolves "scrypt$N$r$p$saltHex$hashHex" with a fresh 16-byte random salt. */
 async function hashPassword(password) {
   if (typeof password !== 'string') throw invalid('password must be a string');
   const salt = crypto.randomBytes(SALT_BYTES);
-  const hash = await scryptAsync(password, salt);
-  return `${salt.toString('hex')}:${hash.toString('hex')}`;
+  const { N, r, p } = SCRYPT_PARAMS;
+  // NFC: the same password typed with marks in another order (Thai tone/vowel marks, e + ´) still matches.
+  const hash = await scryptAsync(password.normalize('NFC'), salt, SCRYPT_PARAMS);
+  return `scrypt$${N}$${r}$${p}$${salt.toString('hex')}$${hash.toString('hex')}`;
 }
 
-/** Async. Timing-safe comparison of password against a "saltHex:hashHex" string. */
+/** Async. Timing-safe comparison of password against a stored hash (current or legacy format). */
 async function verifyPassword(password, stored) {
-  if (typeof password !== 'string' || typeof stored !== 'string') return false;
-  const parts = stored.split(':');
-  if (parts.length !== 2) return false;
-  const [saltHex, hashHex] = parts;
-  if (!/^[0-9a-f]+$/i.test(saltHex) || !/^[0-9a-f]+$/i.test(hashHex)) return false;
-  const salt = Buffer.from(saltHex, 'hex');
-  const expected = Buffer.from(hashHex, 'hex');
-  if (salt.length === 0 || expected.length !== SCRYPT_KEYLEN) return false;
-  const actual = await scryptAsync(password, salt);
-  if (actual.length !== expected.length) return false;
-  return crypto.timingSafeEqual(actual, expected);
+  if (typeof password !== 'string') return false;
+  const h = parseStoredHash(stored);
+  if (!h) return false;
+  let actual;
+  try {
+    actual = await scryptAsync(h.legacy ? password : password.normalize('NFC'), h.salt, h.params);
+  } catch {
+    return false; // N not a power of two, or N/r over SCRYPT_MAXMEM: a row this code never wrote
+  }
+  return actual.length === h.expected.length && crypto.timingSafeEqual(actual, h.expected);
+}
+
+/** True when a stored hash is legacy or was made with params other than SCRYPT_PARAMS. */
+function needsRehash(stored) {
+  const h = parseStoredHash(stored);
+  if (!h || h.legacy) return true;
+  return h.params.N !== SCRYPT_PARAMS.N || h.params.r !== SCRYPT_PARAMS.r || h.params.p !== SCRYPT_PARAMS.p;
 }
 
 // ---------------------------------------------------------------------------
@@ -183,6 +226,17 @@ const MIGRATIONS = [
   );
   CREATE INDEX IF NOT EXISTS idx_alerts_owner ON alerts(owner);
   `,
+  // v2: index for the expired-session sweep (was a full scan) + rate-limit counters that survive restarts.
+  `
+  CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+
+  CREATE TABLE IF NOT EXISTS rate_limits (
+    k          TEXT PRIMARY KEY,
+    count      INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS idx_rate_limits_expires ON rate_limits(expires_at);
+  `,
 ];
 
 function migrate(db) {
@@ -217,18 +271,22 @@ function createStore({ dbPath } = {}) {
   db.exec('PRAGMA foreign_keys = ON');
   migrate(db);
   if (SCHEMA_VERSION !== MIGRATIONS.length) throw new Error('schema version mismatch');
+  dummyHash().catch(() => {}); // warm it so the first unknown-id login is not slower than a known one
 
   const stmt = {
     ping: db.prepare('SELECT 1 AS ok'),
 
     insertUser: db.prepare('INSERT INTO users (id, password_hash, created_at) VALUES (?, ?, ?)'),
     getUserHash: db.prepare('SELECT password_hash FROM users WHERE id = ?'),
+    // Compare-and-swap on the old hash, so a concurrent change never overwrites a newer hash.
+    updateUserHash: db.prepare('UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?'),
 
     insertSession: db.prepare(
       'INSERT INTO sessions (token_hash, owner, expires_at, created_at) VALUES (?, ?, ?, ?)'
     ),
     getSession: db.prepare('SELECT owner, expires_at FROM sessions WHERE token_hash = ?'),
     deleteSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
+    deleteOwnerSessions: db.prepare('DELETE FROM sessions WHERE owner = ?'),
     // Global sweep by expiry only. No table references sessions, so one DELETE is atomic and complete.
     purgeAllSessions: db.prepare('DELETE FROM sessions WHERE expires_at <= ?'),
 
@@ -271,6 +329,17 @@ function createStore({ dbPath } = {}) {
        FROM alerts WHERE owner = ? AND (expires_at IS NULL OR expires_at > ?)
        ORDER BY expires_at, id`
     ),
+
+    // Window reset and increment in one statement, so two connections can't race it.
+    hitLimit: db.prepare(
+      `INSERT INTO rate_limits (k, count, expires_at) VALUES (?1, 1, ?3)
+       ON CONFLICT(k) DO UPDATE SET
+         count      = CASE WHEN expires_at <= ?2 THEN 1  ELSE count + 1 END,
+         expires_at = CASE WHEN expires_at <= ?2 THEN ?3 ELSE expires_at END
+       RETURNING count`
+    ),
+    resetLimit: db.prepare('DELETE FROM rate_limits WHERE k = ?'),
+    purgeAllLimits: db.prepare('DELETE FROM rate_limits WHERE expires_at <= ?'),
   };
 
   let closed = false;
@@ -312,7 +381,64 @@ function createStore({ dbPath } = {}) {
       await verifyPassword(typeof password === 'string' ? password : '', await dummyHash()); // timing equalization
       return null;
     }
-    return (await verifyPassword(password, row.password_hash)) ? id : null;
+    if (!(await verifyPassword(password, row.password_hash))) return null;
+    if (needsRehash(row.password_hash)) {
+      // Upgrade legacy/weaker hashes in place while the plaintext is in hand (the only time it is).
+      // Compare-and-swap on the old hash: a concurrent password change is never overwritten.
+      // Best effort: a failure must not fail the login.
+      try {
+        const upgraded = await hashPassword(password);
+        if (!closed) stmt.updateUserHash.run(upgraded, id, row.password_hash);
+      } catch {
+        /* keep the old hash; it still verifies */
+      }
+    }
+    return id;
+  }
+
+  /**
+   * Async. Verifies currentPassword, stores a hash of newPassword and deletes every session of the
+   * owner in one transaction. Resolves { sessionsRevoked }, or null when currentPassword is wrong
+   * or the owner is gone. Throws INVALID_INPUT for a bad new password.
+   * Invariant: the UPDATE is a compare-and-swap on the hash that currentPassword was verified
+   * against, so two concurrent changes from the same old password can't both win (the loser
+   * gets CONFLICT instead of overwriting a password it never proved it knew).
+   */
+  async function changePassword(owner, currentPassword, newPassword) {
+    ensureOpen();
+    requireOwner(owner);
+    validatePassword(newPassword);
+    const row = stmt.getUserHash.get(owner);
+    if (!row) {
+      await verifyPassword(typeof currentPassword === 'string' ? currentPassword : '', await dummyHash()); // timing equalization
+      return null;
+    }
+    if (!(await verifyPassword(currentPassword, row.password_hash))) return null;
+    const hash = await hashPassword(newPassword);
+    ensureOpen(); // store may have closed while hashing
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (Number(stmt.updateUserHash.run(hash, owner, row.password_hash).changes) !== 1) {
+        throw codedError('CONFLICT', 'password changed concurrently');
+      }
+      const sessionsRevoked = Number(stmt.deleteOwnerSessions.run(owner).changes);
+      db.exec('COMMIT');
+      return { sessionsRevoked };
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /**
+   * Fingerprint of the stored hash, or null for an unknown id. It changes whenever the password
+   * changes (new salt), so anything bound to it, like trusted-device cookies, dies with the old password.
+   * It is a hash of a hash: never returns the stored hash itself.
+   */
+  function credentialTag(id) {
+    ensureOpen();
+    const row = typeof id === 'string' ? stmt.getUserHash.get(id) : undefined;
+    return row ? sha256Hex(row.password_hash) : null;
   }
 
   // --- sessions -------------------------------------------------------------
@@ -350,6 +476,32 @@ function createStore({ dbPath } = {}) {
     const ms = Number(nowMs);
     if (!Number.isFinite(ms)) throw invalid('nowMs must be a number');
     return Number(stmt.purgeAllSessions.run(Math.floor(ms)).changes);
+  }
+
+  // --- rate limits ----------------------------------------------------------
+  /**
+   * Counts one hit on `key` in a fixed window of windowMs; returns the count in the current window.
+   * One UPSERT: the window reset and the increment can't race across connections or processes.
+   * No eviction by design: evicting live rows under a flood of unique keys would reset a victim's
+   * counter. Expired rows go in purgeExpiredLimits() from the server sweep.
+   */
+  function hitLimit(key, windowMs, nowMs = Date.now()) {
+    ensureOpen();
+    if (typeof key !== 'string' || key.length === 0 || key.length > 256) throw invalid('limit key must be 1-256 chars');
+    const t = Math.floor(Number(nowMs));
+    return Number(stmt.hitLimit.get(key, t, t + Math.ceil(windowMs)).count);
+  }
+
+  function resetLimit(key) {
+    ensureOpen();
+    stmt.resetLimit.run(String(key));
+  }
+
+  function purgeExpiredLimits(nowMs = Date.now()) {
+    ensureOpen();
+    const ms = Number(nowMs);
+    if (!Number.isFinite(ms)) throw invalid('nowMs must be a number');
+    return Number(stmt.purgeAllLimits.run(Math.floor(ms)).changes);
   }
 
   // --- pointers -------------------------------------------------------------
@@ -511,6 +663,8 @@ function createStore({ dbPath } = {}) {
     ping,
     createUser,
     verifyUser,
+    changePassword,
+    credentialTag,
     createSession,
     getSessionOwner,
     deleteSession,
@@ -520,6 +674,9 @@ function createStore({ dbPath } = {}) {
     deletePointer,
     purgeExpiredPointers,
     purgeExpiredSessions,
+    hitLimit,
+    resetLimit,
+    purgeExpiredLimits,
     createInquiry,
     getInquiry,
     listInquiries,
@@ -533,4 +690,4 @@ function createStore({ dbPath } = {}) {
   };
 }
 
-module.exports = { createStore, hashPassword, verifyPassword, POINTER_PREFIX };
+module.exports = { createStore, hashPassword, verifyPassword, needsRehash, POINTER_PREFIX };

@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { createServer } = require('../server');
-const { hashPassword, verifyPassword } = require('../src/storage/sqlite_store');
+const { createStore, hashPassword, verifyPassword } = require('../src/storage/sqlite_store');
 const { createRateLimiter, clientIp, createSemaphore } = require('../src/security/rate_limiter');
 
 const silent = { info() {}, warn() {}, error() {}, log() {} };
@@ -48,7 +48,7 @@ describe('Risk 1: async scrypt does not block the event loop', () => {
     const p = hashPassword('Correct-Horse-1');
     assert.ok(p instanceof Promise);
     const stored = await p;
-    assert.match(stored, /^[0-9a-f]{32}:[0-9a-f]{128}$/);
+    assert.match(stored, /^scrypt\$16384\$8\$1\$[0-9a-f]{32}\$[0-9a-f]{128}$/);
     assert.equal(await verifyPassword('Correct-Horse-1', stored), true);
     assert.equal(await verifyPassword('wrong-password', stored), false);
   });
@@ -65,7 +65,7 @@ describe('Risk 1: async scrypt does not block the event loop', () => {
   });
 
   it('/health answers while many logins are hashing', async () => {
-    const ctx = await startApp({ limits: { loginPerIp: 1000, loginPerId: 1000 } });
+    const ctx = await startApp({ limits: { loginPerIp: 1000, loginPerId: 1000, hashMaxPerClient: 1000 } });
     try {
       assert.equal((await post(ctx.base, '/auth/register', { id: 'loop_user', password: 'Loop-Pass-123' })).status, 201);
       const logins = Array.from({ length: 12 }, () =>
@@ -84,7 +84,7 @@ describe('Risk 1: async scrypt does not block the event loop', () => {
   });
 
   it('returns 503 + Retry-After when the hash queue is full', async () => {
-    const ctx = await startApp({ limits: { hashConcurrency: 1, hashMaxQueue: 1, loginPerIp: 1000, loginPerId: 1000 } });
+    const ctx = await startApp({ limits: { hashConcurrency: 1, hashMaxQueue: 1, hashMaxPerClient: 1000, loginPerIp: 1000, loginPerId: 1000 } });
     try {
       const statuses = await Promise.all(
         Array.from({ length: 8 }, (_, i) =>
@@ -133,9 +133,9 @@ describe('Risk 2: login limiter by IP and by ID, proxy-aware', () => {
         );
       }
       assert.deepEqual(codes, [401, 401, 429, 429]);
-      // Case variants of the ID share the same counter.
+      // IDs are case-sensitive: "VICTIM" is another (unknown) ID with its own counter.
       const r = await post(ctx.base, '/auth/login', { id: 'VICTIM', password: 'wrong-pass-1' }, { 'X-Forwarded-For': '203.0.113.9' });
-      assert.equal(r.status, 429);
+      assert.equal(r.status, 401);
     } finally {
       await ctx.stop();
     }
@@ -194,16 +194,30 @@ describe('rate_limiter unit', () => {
     assert.equal(clientIp(req(null, '::ffff:127.0.0.1'), 0), '127.0.0.1');
   });
 
-  it('window expiry and bounded memory', () => {
-    let t = 0;
-    const rl = createRateLimiter({ windowMs: 100, max: 2, maxKeys: 3, now: () => t });
-    rl.hit('a');
-    rl.hit('a');
-    assert.equal(rl.blocked('a'), true);
-    t = 150;
-    assert.equal(rl.blocked('a'), false);
-    for (const k of ['b', 'c', 'd', 'e', 'f']) rl.hit(k);
-    assert.ok(rl.size <= 3, `size=${rl.size}`);
+  it('fixed window in SQLite: counts, expires, resets, survives reopen, is purged', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qab-rl-'));
+    const dbPath = path.join(dir, 'test.db');
+    let store = createStore({ dbPath });
+    try {
+      assert.deepEqual([1, 2, 3].map(() => store.hitLimit('k', 100, 0)), [1, 2, 3]);
+      assert.equal(store.hitLimit('other', 100, 0), 1, 'keys are independent');
+      assert.equal(store.hitLimit('k', 100, 100), 1, 'a new window starts at 1');
+      store.resetLimit('k');
+      assert.equal(store.hitLimit('k', 100, 150), 1);
+      store.close();
+      store = createStore({ dbPath });
+      assert.equal(store.hitLimit('k', 100, 160), 2, 'a restart keeps the count');
+      assert.equal(store.purgeExpiredLimits(10_000), 2, 'sweep drops both expired rows');
+
+      const rl = createRateLimiter({ store, name: 'unit', windowMs: 60_000, max: 2, keyOf: (k) => `h(${k})` });
+      assert.deepEqual([1, 2, 3].map(() => rl.exceeded('ip')), [false, false, true]);
+      rl.reset('ip');
+      assert.equal(rl.exceeded('ip'), false);
+      assert.throws(() => createRateLimiter({ store, name: 'Bad Name', windowMs: 1, max: 1 }));
+    } finally {
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('semaphore caps concurrency and rejects when the queue is full', async () => {
