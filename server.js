@@ -516,10 +516,15 @@ function createServer(opts = {}) {
       req.resume();
       return send(res, 400, { error: 'bad_request' });
     }
-    // Log only route shapes: never the query string, never an inquiry id, never a path that matched
-    // no route (it is arbitrary client text and may carry a token, e.g. "/x%3Faccess_token=...").
+    // Log only route shapes: never the query string, never an inquiry or chapter id (client-chosen
+    // path text), never a path that matched no route (it is arbitrary client text and may carry a
+    // token, e.g. "/x%3Faccess_token=...").
     const logPath = (status) =>
-      status === 404 ? '/<unmatched>' : url.pathname.replace(/^\/api\/inquiries\/.+$/, '/api/inquiries/:id');
+      status === 404
+        ? '/<unmatched>'
+        : url.pathname
+            .replace(/^\/api\/inquiries\/.+$/, '/api/inquiries/:id')
+            .replace(/^\/api\/chapters\/.+$/, '/api/chapters/:id');
     const logLine = (status) => log.info(`[http] ${method} ${logPath(status)} ${status} ${Date.now() - started}ms`);
 
     try {
