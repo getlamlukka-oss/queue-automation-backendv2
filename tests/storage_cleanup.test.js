@@ -140,3 +140,80 @@ describe('WAL bounds', () => {
     }
   });
 });
+
+describe('session expiry index (migration v2)', () => {
+  it('a fresh database gets idx_sessions_expires and the sweep uses it', () => {
+    const { dir, dbPath } = tempDb();
+    const store = createStore({ dbPath });
+    store.close();
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 2);
+      const idx = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_expires'").get();
+      assert.ok(idx, 'index exists');
+      const plan = db
+        .prepare('EXPLAIN QUERY PLAN DELETE FROM sessions WHERE expires_at <= ?')
+        .all(0)
+        .map((r) => r.detail)
+        .join(' | ');
+      assert.match(plan, /idx_sessions_expires/, `plan: ${plan}`);
+    } finally {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('upgrades an existing v1 database in place and keeps its sessions', async () => {
+    const { dir, dbPath } = tempDb();
+    let store = createStore({ dbPath });
+    await store.createUser('vone_', 'password-v1');
+    const token = store.createSession('vone_', 60 * 60 * 1000);
+    store.close();
+    // Turn it back into a v1 file: no index, user_version = 1.
+    const raw = new DatabaseSync(dbPath);
+    raw.exec('DROP INDEX idx_sessions_expires; PRAGMA user_version = 1;');
+    raw.close();
+
+    store = createStore({ dbPath });
+    try {
+      assert.equal(store.getSessionOwner(token), 'vone_', 'old sessions still work');
+    } finally {
+      store.close();
+    }
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 2);
+      assert.ok(db.prepare("SELECT 1 AS x FROM sqlite_master WHERE name = 'idx_sessions_expires'").get());
+    } finally {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('boot sweep', () => {
+  it('deletes sessions that expired while the server was down, at listen()', async () => {
+    const { dir, dbPath } = tempDb();
+    const store = createStore({ dbPath });
+    await store.createUser('downt', 'password-dt');
+    store.createSession('downt', 1);
+    const live = store.createSession('downt', 60 * 60 * 1000);
+    store.close();
+    await sleep(5);
+    const app = createServer({
+      dbPath,
+      sessionSecret: 'test-secret-test-secret-test-secret',
+      nodeEnv: 'test',
+      logger: silentLogger,
+      purgeIntervalMs: 60 * 60 * 1000, // the interval alone would not run during this test
+    });
+    try {
+      await app.listen(0);
+      assert.equal(countSessions(dbPath), 1, 'expired session gone right after boot');
+      assert.equal(app.store.getSessionOwner(live), 'downt');
+    } finally {
+      await app.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

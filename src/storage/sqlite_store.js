@@ -22,7 +22,7 @@ const { DatabaseSync } = require('node:sqlite');
 
 const POINTER_PREFIX = 'ref:';
 const MAX_POINTER_LENGTH = 512;
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 const SCRYPT_KEYLEN = 64;
 const SALT_BYTES = 16;
@@ -182,6 +182,10 @@ const MIGRATIONS = [
     created_at    TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_alerts_owner ON alerts(owner);
+  `,
+  // v2: the expired-session sweep (DELETE ... WHERE expires_at <= ?) was a full table scan.
+  `
+  CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
   `,
 ];
 

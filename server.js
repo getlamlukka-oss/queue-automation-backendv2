@@ -454,7 +454,7 @@ function createServer(opts = {}) {
       server.listen(port, host, () => {
         server.off('error', reject);
         scheduler.start();
-        purgeTimer = setInterval(() => {
+        const sweep = () => {
           // Independent try blocks: one sweep failing must not stall the others.
           try {
             store.purgeExpiredPointers();
@@ -476,7 +476,11 @@ function createServer(opts = {}) {
           } catch (e) {
             log.warn(`[purge] rate limits failed ${e && e.code ? e.code : ''}`);
           }
-        }, purgeIntervalMs);
+        };
+        // Sweep once at boot too: after downtime, rows that expired meanwhile go now,
+        // not up to purgeIntervalMs later.
+        sweep();
+        purgeTimer = setInterval(sweep, purgeIntervalMs);
         purgeTimer.unref();
         resolve({ port: server.address().port });
       });

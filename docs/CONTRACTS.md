@@ -28,7 +28,7 @@ const app = createServer({
   quizCachePath,          // default json/quiz_cache.json
   windows,                // optional array, default json/event_windows.json
   schedulerIntervalMs,    // default 30000
-  purgeIntervalMs,        // default 600000; sweeps expired pointers + sessions + rate-limit rows
+  purgeIntervalMs,        // default 600000; sweeps expired pointers + sessions + rate-limit rows (also once at listen())
   webhookUrl,             // optional
   logger,                 // {info,warn,error}; default console
   now,                    // optional () => ms, injected into scheduler
